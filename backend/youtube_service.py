@@ -18,6 +18,7 @@ import yt_dlp
 from yt_dlp.utils import download_range_func
 
 from .models import (
+    SUPPORTED_COOKIE_BROWSERS,
     CacheStats,
     ChapterInfo,
     HeatmapPoint,
@@ -372,10 +373,34 @@ def _normalize_cues(cues: list[TranscriptCue]) -> list[TranscriptCue]:
     return merged
 
 
-def fetch_video_bundle(url: str) -> tuple[VideoMeta, list[TranscriptCue], list[HeatmapPoint], list[ChapterInfo]]:
+def _apply_ytdlp_auth_opts(
+    ydl_opts: dict[str, Any],
+    cookies_browser: Optional[str] = None,
+    proxy_url: Optional[str] = None,
+    cookies_file: Optional[Path] = None,
+) -> None:
+    """Attach optional YouTube cookies (file or browser) and proxy URL to yt-dlp options."""
+    if cookies_file and cookies_file.exists() and cookies_file.stat().st_size > 20:
+        ydl_opts["cookiefile"] = str(cookies_file)
+    else:
+        browser = (cookies_browser or os.environ.get("CLIPPULSE_COOKIES_BROWSER", "")).strip().lower()
+        if browser in SUPPORTED_COOKIE_BROWSERS:
+            ydl_opts["cookiesfrombrowser"] = (browser,)
+
+    proxy = (proxy_url or os.environ.get("CLIPPULSE_PROXY", "")).strip()
+    if proxy and proxy.startswith(("http://", "https://", "socks4://", "socks5://", "socks5h://")):
+        ydl_opts["proxy"] = proxy
+
+
+def fetch_video_bundle(
+    url: str,
+    cookies_browser: Optional[str] = None,
+    proxy_url: Optional[str] = None,
+    cookies_file: Optional[Path] = None,
+) -> tuple[VideoMeta, list[TranscriptCue], list[HeatmapPoint], list[ChapterInfo]]:
     clean_url = validate_youtube_url(url)
 
-    ydl_opts = {
+    ydl_opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
@@ -383,6 +408,7 @@ def fetch_video_bundle(url: str) -> tuple[VideoMeta, list[TranscriptCue], list[H
         "extract_flat": False,
         "socket_timeout": 20,
     }
+    _apply_ytdlp_auth_opts(ydl_opts, cookies_browser=cookies_browser, proxy_url=proxy_url, cookies_file=cookies_file)
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(clean_url, download=False)
@@ -480,11 +506,72 @@ def _probe_media_duration(ffmpeg_exe: str, path: Path) -> Optional[float]:
     return None
 
 
+def inspect_local_video(
+    media_path: Path,
+    video_id: str,
+    title: str,
+    thumb_path: Path,
+) -> VideoMeta:
+    """Probe a locally uploaded video file and generate a JPEG preview thumbnail."""
+    ffmpeg_exe = get_ffmpeg_exe()
+    duration = _probe_media_duration(ffmpeg_exe, media_path)
+    if not duration or duration <= 0.5:
+        raise ValueError("Не удалось определить длительность загруженного видеофайла.")
+
+    thumb_path.parent.mkdir(parents=True, exist_ok=True)
+    seek_t = min(max(0.5, duration * 0.15), max(0.0, duration - 0.5))
+    try:
+        subprocess.run(
+            [
+                ffmpeg_exe,
+                "-y",
+                "-hide_banner",
+                "-ss",
+                f"{seek_t:.2f}",
+                "-i",
+                str(media_path),
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=640:-2",
+                "-q:v",
+                "3",
+                str(thumb_path),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        )
+    except Exception:
+        pass
+
+    thumb_url = f"/api/uploads/{video_id}/thumb.jpg" if thumb_path.exists() else ""
+    return VideoMeta(
+        video_id=video_id,
+        url=f"local://{video_id}",
+        title=title,
+        channel="Локальный файл",
+        duration=round(duration, 2),
+        thumbnail=thumb_url,
+        source_type="local",
+        local_media_url=f"/api/uploads/{video_id}/media",
+        has_transcript=False,
+        has_word_timings=False,
+        has_heatmap=False,
+    )
+
+
 def download_video_cached(
     url: str,
     video_id: str,
     cache_dir: Path,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    cookies_browser: Optional[str] = None,
+    proxy_url: Optional[str] = None,
+    cookies_file: Optional[Path] = None,
 ) -> Path:
     """Download full video into cache_dir/{video_id}.mp4 (reuses existing cache, thread-safe)."""
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -521,7 +608,7 @@ def download_video_cached(
             elif status == "finished":
                 progress_cb(48, "Объединение видео и аудио дорожек...")
 
-        ydl_opts = {
+        ydl_opts: dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
@@ -537,6 +624,7 @@ def download_video_cached(
             "progress_hooks": [hook],
             "socket_timeout": 30,
         }
+        _apply_ytdlp_auth_opts(ydl_opts, cookies_browser=cookies_browser, proxy_url=proxy_url, cookies_file=cookies_file)
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([url])
@@ -587,6 +675,9 @@ def _download_single_segment(
     r_end: float,
     seg_dir: Path,
     ffmpeg_exe: str,
+    cookies_browser: Optional[str] = None,
+    proxy_url: Optional[str] = None,
+    cookies_file: Optional[Path] = None,
 ) -> Path:
     seg_dir.mkdir(parents=True, exist_ok=True)
     seg_key = f"{safe_id}_{int(round(r_start * 10))}_{int(round(r_end * 10))}"
@@ -602,7 +693,7 @@ def _download_single_segment(
             return target_mp4
 
         outtmpl = str(seg_dir / f"{seg_key}.%(ext)s")
-        ydl_opts = {
+        ydl_opts: dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
@@ -619,6 +710,7 @@ def _download_single_segment(
             "outtmpl": outtmpl,
             "socket_timeout": 30,
         }
+        _apply_ytdlp_auth_opts(ydl_opts, cookies_browser=cookies_browser, proxy_url=proxy_url, cookies_file=cookies_file)
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([url])
@@ -656,6 +748,9 @@ def download_clips_media(
     partial_download: bool = True,
     video_duration: Optional[float] = None,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    cookies_browser: Optional[str] = None,
+    proxy_url: Optional[str] = None,
+    cookies_file: Optional[Path] = None,
 ) -> list[tuple[Path, float, float]]:
     """
     Prepare local media sources for each clip.
@@ -702,7 +797,17 @@ def download_clips_media(
                         pct,
                         f"Быстрое скачивание отрезка {idx + 1}/{len(ranges)} ({r_start:.0f}–{r_end:.0f} с)...",
                     )
-                seg_path = _download_single_segment(url, safe_id, r_start, r_end, seg_dir, ffmpeg_exe)
+                seg_path = _download_single_segment(
+                    url,
+                    safe_id,
+                    r_start,
+                    r_end,
+                    seg_dir,
+                    ffmpeg_exe,
+                    cookies_browser=cookies_browser,
+                    proxy_url=proxy_url,
+                    cookies_file=cookies_file,
+                )
                 seg_files.append((r_start, r_end, seg_path))
                 keep_set.add(seg_path)
 
@@ -734,6 +839,9 @@ def download_clips_media(
         video_id=video_id,
         cache_dir=cache_dir,
         progress_cb=progress_cb,
+        cookies_browser=cookies_browser,
+        proxy_url=proxy_url,
+        cookies_file=cookies_file,
     )
     return [(full_path, float(c.start), float(c.end)) for c in clips]
 
@@ -743,6 +851,9 @@ def download_audio_cached(
     video_id: str,
     cache_dir: Path,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    cookies_browser: Optional[str] = None,
+    proxy_url: Optional[str] = None,
+    cookies_file: Optional[Path] = None,
 ) -> Path:
     """Download compact audio-only track for Whisper transcription (reuses full video if cached)."""
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -775,7 +886,7 @@ def download_audio_cached(
                     pct = int(min(28, max(4, (downloaded / total) * 24 + 4)))
                     progress_cb(pct, f"Скачивание аудио для Whisper ({int(downloaded / total * 100)}%)...")
 
-        ydl_opts = {
+        ydl_opts: dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
@@ -785,6 +896,7 @@ def download_audio_cached(
             "progress_hooks": [hook],
             "socket_timeout": 30,
         }
+        _apply_ytdlp_auth_opts(ydl_opts, cookies_browser=cookies_browser, proxy_url=proxy_url, cookies_file=cookies_file)
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([url])

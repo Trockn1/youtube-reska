@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import time
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -30,7 +32,9 @@ from backend.reframe_service import (
 )
 from backend.renderer import (
     _escape_ffmpeg_filter_path,
+    detect_best_video_encoder,
     generate_ass_overlay,
+    generate_srt_text,
     hex_to_ass_color,
     render_short_video,
 )
@@ -509,3 +513,156 @@ def test_silence_removal_jump_cut_e2e(tmp_path: Path):
     )
     assert out.exists() and out.stat().st_size > 15_000
     assert 3.8 <= final_dur <= 4.7
+
+
+def test_music_ducking_loudnorm_watermark_ken_burns_and_gpu_detect(tmp_path: Path):
+    enc_name, enc_args = detect_best_video_encoder()
+    assert enc_name in {"h264_nvenc", "h264_qsv", "h264_amf", "libx264"}
+    assert "-c:v" in enc_args
+
+    ffmpeg_exe = get_ffmpeg_exe()
+    src = _create_synthetic_video(tmp_path / "src_brand.mp4", duration=4.0)
+
+    # Create a tiny synthetic background music MP3/WAV
+    bgm = tmp_path / "bgm.wav"
+    res_m = subprocess.run(
+        [
+            ffmpeg_exe, "-y", "-hide_banner",
+            "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000:duration=2",
+            str(bgm),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+    )
+    assert res_m.returncode == 0
+
+    # Create a tiny synthetic PNG logo with alpha
+    wm = tmp_path / "logo.png"
+    res_w = subprocess.run(
+        [
+            ffmpeg_exe, "-y", "-hide_banner",
+            "-f", "lavfi", "-i", "color=c=red@0.8:s=120x60:d=0.1",
+            "-frames:v", "1", str(wm),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+    )
+    assert res_w.returncode == 0
+
+    out = tmp_path / "branded.mp4"
+    meta_out: dict = {}
+    uniq = UniqualizationOptions(
+        enabled=True,
+        preset="custom",
+        zoom_crop=False,
+        ken_burns=True,
+        color_grade=True,
+        speed=1.0,
+        audio_pitch=False,
+        progress_bar=True,
+    )
+    dur = render_short_video(
+        source_path=src,
+        clips=[RenderClipInput(start=0.0, end=2.5)],
+        output_path=out,
+        aspect_ratio="9:16",
+        crop_mode="crop",
+        burn_subtitles=False,
+        loudnorm=True,
+        music_path=bgm,
+        music_volume_db=-22.0,
+        music_ducking=True,
+        watermark_path=wm,
+        watermark_position="top_right",
+        watermark_opacity=0.8,
+        encoder_mode="auto",
+        uniqualization=uniq,
+        meta_out=meta_out,
+    )
+    assert out.exists() and out.stat().st_size > 15_000
+    assert 2.2 <= dur <= 2.8
+    assert meta_out.get("encoder_used") == enc_name
+
+
+def test_local_upload_srt_zip_and_cookies_api(tmp_path: Path, monkeypatch):
+    import backend.main as main_mod
+
+    monkeypatch.setattr(main_mod, "OUTPUT_DIR", tmp_path / "out")
+    monkeypatch.setattr(main_mod, "UPLOADS_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(main_mod, "MUSIC_DIR", tmp_path / "music")
+    monkeypatch.setattr(main_mod, "WATERMARK_DIR", tmp_path / "wm")
+    monkeypatch.setattr(main_mod, "COOKIES_FILE", tmp_path / "cookies.txt")
+    for d in (main_mod.OUTPUT_DIR, main_mod.UPLOADS_DIR, main_mod.MUSIC_DIR, main_mod.WATERMARK_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+    client = TestClient(app)
+
+    # 1) SRT export
+    srt = generate_srt_text(
+        clips=[RenderClipInput(start=10.0, end=15.0)],
+        transcript=[TranscriptCue(start=10.5, end=13.0, text="Тестовая строка")],
+        speed=1.0,
+    )
+    assert "00:00:00,500 --> 00:00:03,000" in srt
+    r_srt = client.post(
+        "/api/export/srt",
+        json={
+            "short_title": "Русские субтитры",
+            "clips": [{"start": 10.0, "end": 15.0}],
+            "transcript": [{"start": 10.5, "end": 13.0, "text": "Тестовая строка"}],
+            "speed": 1.0,
+        },
+    )
+    assert r_srt.status_code == 200
+    assert "Тестовая строка" in r_srt.text
+
+    # 2) ZIP export with MP4 + publish description
+    jid = "zipjob01"
+    (main_mod.OUTPUT_DIR / f"{jid}.mp4").write_bytes(b"FAKE_MP4_DATA" * 64)
+    (main_mod.OUTPUT_DIR / f"{jid}.json").write_text(
+        json.dumps(
+            {
+                "job_id": jid,
+                "status": "done",
+                "progress": 100,
+                "short_title": "Тест Шорт",
+                "description": "Описание ролика",
+                "hashtags": ["#shorts", "#test"],
+                "pinned_comment": "Пишите мнение!",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    r_zip = client.post("/api/export/zip", json={"job_ids": [jid], "archive_name": "Пакет шортсов"})
+    assert r_zip.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(r_zip.content), "r") as zf:
+        names = zf.namelist()
+        assert any(n.endswith(".mp4") for n in names)
+        txt_name = next(n for n in names if n.endswith("_publish.txt"))
+        pub_txt = zf.read(txt_name).decode("utf-8")
+        assert "Описание ролика" in pub_txt and "#shorts" in pub_txt
+
+    # 3) Local video upload + media & thumb endpoints
+    src = _create_synthetic_video(tmp_path / "local_demo.mp4", duration=4.0)
+    with src.open("rb") as f:
+        r_up = client.post(
+            "/api/upload",
+            files={"file": ("my_podcast.mp4", f, "video/mp4")},
+            data={"target_duration": "30", "shorts_count": "1", "niche_preset": "podcast"},
+        )
+    assert r_up.status_code == 200
+    up_data = r_up.json()
+    assert up_data["video"]["source_type"] == "local"
+    assert len(up_data["shorts"]) == 1
+    assert len(up_data["shorts"][0]["hashtags"]) >= 3
+    vid_id = up_data["video"]["video_id"]
+    assert client.get(f"/api/uploads/{vid_id}/media").status_code == 200
+    assert client.get(f"/api/uploads/{vid_id}/thumb.jpg").status_code == 200
+
+    # 4) Cookies.txt upload & delete
+    r_ck = client.post(
+        "/api/settings/cookies",
+        files={"file": ("cookies.txt", b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n", "text/plain")},
+    )
+    assert r_ck.status_code == 200 and r_ck.json()["has_cookies_file"] is True
+    r_ck_del = client.delete("/api/settings/cookies")
+    assert r_ck_del.status_code == 200 and r_ck_del.json()["has_cookies_file"] is False

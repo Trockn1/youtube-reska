@@ -12,19 +12,20 @@
 
   <header class="topbar">
     <div class="container topbar-inner">
-      <div class="brand">
-        <div class="brand-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <polygon points="6 4 20 12 6 20 6 4"></polygon>
-          </svg>
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="6 4 20 12 6 20 6 4"></polygon>
+            </svg>
+          </div>
+          <div>
+            <div class="brand-name">ClipPulse <span class="ver-tag">2.2</span></div>
+            <div class="brand-sub">YouTube & локальные видео → студия Shorts</div>
+          </div>
         </div>
-        <div>
-          <div class="brand-name">ClipPulse <span class="ver-tag">2.0</span></div>
-          <div class="brand-sub">YouTube → хайлайты, субтитры и пакеты Shorts</div>
-        </div>
-      </div>
 
       <div class="topbar-actions">
+        <span id="gpuBadge" class="mode-pill gpu-pill" title="Определённый видеокодировщик FFmpeg">⚡ Кодек: ...</span>
         <button id="cacheBtn" class="mode-pill cache-pill" type="button" title="Размер локального кэша (нажмите, чтобы очистить)">
           <span id="cacheStatusText">Кэш: 0 МБ</span>
         </button>
@@ -50,8 +51,13 @@
         </p>
       </div>
 
+      <div class="source-mode-tabs" id="sourceModeTabs">
+        <button type="button" class="source-tab active" data-source="youtube">🔗 Ссылка YouTube</button>
+        <button type="button" class="source-tab" data-source="local">📁 Загрузить видео с диска (MP4 / MOV / MKV)</button>
+      </div>
+
       <form id="analyzeForm" class="url-form">
-        <div class="url-input-wrap">
+        <div id="youtubeSourceRow" class="url-input-wrap">
           <svg class="url-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
             <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
@@ -61,9 +67,14 @@
             type="url"
             placeholder="https://www.youtube.com/watch?v=..."
             autocomplete="off"
-            required
           />
           <button id="clearUrlBtn" type="button" class="clear-btn hidden" aria-label="Очистить">×</button>
+        </div>
+
+        <div id="localSourceRow" class="local-upload-box hidden">
+          <input id="localFileInput" type="file" accept=".mp4,.mkv,.mov,.webm,.avi,.m4v,video/*" class="hidden" />
+          <button id="pickLocalFileBtn" type="button" class="btn btn-secondary">📁 Выбрать видеофайл</button>
+          <span id="localFileName" class="muted">Файл не выбран (записи OBS, подкасты, MP4/MOV/MKV)</span>
         </div>
 
         <div class="analyze-controls">
@@ -89,6 +100,18 @@
           </label>
 
           <label class="inline-select">
+            <span>Ниша</span>
+            <select id="nichePreset">
+              <option value="general" selected>Универсальный</option>
+              <option value="podcast">Подкаст / Инсайты</option>
+              <option value="humor">Юмор / Стримы</option>
+              <option value="education">Обучение / Гайды</option>
+              <option value="business">Бизнес / Деньги</option>
+              <option value="custom">Свой промпт...</option>
+            </select>
+          </label>
+
+          <label class="inline-select">
             <span>Анализ</span>
             <select id="analysisMode">
               <option value="auto" selected>Гибридный (Авто)</option>
@@ -101,6 +124,10 @@
             <span class="btn-label">Анализировать видео</span>
             <span class="spinner hidden" id="analyzeSpinner"></span>
           </button>
+        </div>
+
+        <div id="customPromptRow" class="custom-prompt-row hidden">
+          <input id="customPromptInput" type="text" placeholder="Укажите фокус для Gemini (например: вырезай только споры и жёсткие выводы гостей)..." />
         </div>
       </form>
 
@@ -123,6 +150,9 @@
             </div>
             <div id="ytPlayerContainer" class="yt-player-container hidden">
               <div id="ytPlayerMount"></div>
+            </div>
+            <div id="localPlayerContainer" class="yt-player-container hidden">
+              <video id="localPreviewVideo" controls playsinline></video>
             </div>
             <div class="preview-toolbar">
               <span id="ytTimeReadout" class="yt-time-pill">00:00.0</span>
@@ -158,7 +188,7 @@
 
         <div class="timeline-block">
           <div class="timeline-header">
-            <span class="timeline-label">Таймлайн видео и выбранные фрагменты (клик — перейти и проверить)</span>
+            <span class="timeline-label">Таймлайн видео (тяните края фрагментов мышкой или кликните для превью)</span>
             <span id="timelineLegend" class="timeline-legend"></span>
           </div>
           <div id="timelineBar" class="timeline-bar">
@@ -197,6 +227,9 @@
             </button>
             <button type="button" class="editor-tab" data-tab="subtitles">
               Субтитры и Whisper <span id="subsCountBadge" class="tab-badge">0</span>
+            </button>
+            <button type="button" class="editor-tab" data-tab="publish">
+              Публикация и SRT
             </button>
           </div>
 
@@ -283,6 +316,28 @@
             </div>
             <div id="subtitlesList" class="subs-list"></div>
           </div>
+
+          <!-- TAB 3: PUBLISHING METADATA & SRT -->
+          <div id="publishTabPane" class="hidden">
+            <div class="publish-box">
+              <div class="field-group">
+                <label for="publishDescInput">Описание ролика</label>
+                <textarea id="publishDescInput" rows="3" placeholder="Краткое описание для Shorts / Reels / TikTok..."></textarea>
+              </div>
+              <div class="field-group">
+                <label for="publishTagsInput">Хэштеги (через пробел)</label>
+                <input id="publishTagsInput" type="text" placeholder="#shorts #reels #tiktok" />
+              </div>
+              <div class="field-group">
+                <label for="publishPinnedInput">Закреплённый комментарий (для вовлечения)</label>
+                <input id="publishPinnedInput" type="text" placeholder="Вопрос зрителям..." />
+              </div>
+              <div class="publish-actions">
+                <button id="copyPublishBtn" type="button" class="btn btn-primary btn-sm">📋 Копировать всё</button>
+                <button id="exportSrtBtn" type="button" class="btn btn-secondary btn-sm">📄 Скачать .SRT субтитры</button>
+              </div>
+            </div>
+          </div>
         </div>
 
         <!-- Right: Export Settings & Preview -->
@@ -358,6 +413,7 @@
                 <div id="liveMainImg" class="live-main-img"></div>
                 <div id="liveFaceGuide" class="live-face-guide"><span>Face AI</span></div>
                 <div id="liveProgressBar" class="live-progress-bar"></div>
+                <img id="liveWatermarkImg" class="live-watermark-img hidden" src="" alt="" />
                 <div id="liveHookBanner" class="live-hook-banner hidden">Заголовок ролика</div>
                 <div id="liveSubStage" class="live-sub-stage pos-bottom">
                   <div id="liveSubText" class="live-sub-text style-karaoke"></div>
@@ -457,6 +513,7 @@
               <div class="uniq-checks">
                 <label class="uniq-check"><input type="checkbox" id="uniqColor" checked /><span>Цветокоррекция</span></label>
                 <label class="uniq-check"><input type="checkbox" id="uniqZoom" checked /><span>Зум-кроп (+6%)</span></label>
+                <label class="uniq-check"><input type="checkbox" id="uniqKenBurns" /><span>Динамичный зум</span></label>
                 <label class="uniq-check"><input type="checkbox" id="uniqFlip" /><span>Зеркало (Flip)</span></label>
                 <label class="uniq-check"><input type="checkbox" id="uniqPitch" checked /><span>Звук (Pitch/EQ)</span></label>
                 <label class="uniq-check"><input type="checkbox" id="uniqProgress" checked /><span>Полоса прогресса</span></label>
@@ -495,6 +552,60 @@
             </div>
           </div>
 
+          <!-- Audio: Background Music & -14 LUFS Loudness -->
+          <div class="setting-group">
+            <span class="setting-label">🎵 Фоновая музыка и громкость</span>
+            <div class="sub-panel sub-panel-flat">
+              <div class="asset-select-row">
+                <select id="musicFileSelect" class="compact-select">
+                  <option value="">Без фоновой музыки</option>
+                </select>
+                <input id="musicUploadInput" type="file" accept=".mp3,.wav,.m4a,.aac,.ogg,.flac,audio/*" class="hidden" />
+                <button id="uploadMusicBtn" type="button" class="btn btn-sm btn-secondary">+ MP3</button>
+              </div>
+              <div id="musicControlsRow" class="music-controls hidden">
+                <label class="slider-row">
+                  <span>Громкость музыки: <strong id="musicVolReadout">-22 дБ</strong></span>
+                  <input id="musicVolumeSlider" type="range" min="-36" max="-10" step="1" value="-22" />
+                </label>
+                <label class="uniq-check">
+                  <input type="checkbox" id="musicDuckingCheck" checked />
+                  <span>Авто-приглушение музыки под голос (Ducking)</span>
+                </label>
+              </div>
+              <label class="uniq-check">
+                <input type="checkbox" id="loudnormCheck" />
+                <span>Нормализация громкости -14 LUFS (стандарт Shorts)</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Branding: Channel Watermark (PNG) -->
+          <div class="setting-group">
+            <span class="setting-label">🏷️ Логотип канала (PNG)</span>
+            <div class="sub-panel sub-panel-flat">
+              <div class="asset-select-row">
+                <select id="watermarkFileSelect" class="compact-select">
+                  <option value="">Без логотипа</option>
+                </select>
+                <input id="watermarkUploadInput" type="file" accept=".png,.webp,image/png,image/webp" class="hidden" />
+                <button id="uploadWatermarkBtn" type="button" class="btn btn-sm btn-secondary">+ PNG</button>
+              </div>
+              <div id="watermarkControlsRow" class="watermark-controls hidden">
+                <div class="chip-group chip-group-4" id="watermarkPosGroup">
+                  <button type="button" class="chip-btn" data-pos="top_left">↖ Верх-Л</button>
+                  <button type="button" class="chip-btn active" data-pos="top_right">↗ Верх-П</button>
+                  <button type="button" class="chip-btn" data-pos="bottom_left">↙ Низ-Л</button>
+                  <button type="button" class="chip-btn" data-pos="bottom_right">↘ Низ-П</button>
+                </div>
+                <label class="slider-row">
+                  <span>Прозрачность: <strong id="wmOpacityReadout">75%</strong></span>
+                  <input id="wmOpacitySlider" type="range" min="20" max="100" step="5" value="75" />
+                </label>
+              </div>
+            </div>
+          </div>
+
           <!-- Pipeline Speed & Quality Options -->
           <div class="setting-group">
             <div class="pipeline-checks">
@@ -505,6 +616,10 @@
               <label class="uniq-check" title="Микро-фейд звука на склейках убирает щелчки между фрагментами">
                 <input type="checkbox" id="audioCrossfadeCheck" checked />
                 <span>Плавные стыки звука</span>
+              </label>
+              <label class="uniq-check" title="Использовать GPU (NVENC/QSV/AMF), если доступен">
+                <input type="checkbox" id="gpuAutoCheck" checked />
+                <span id="gpuCheckLabel">GPU-ускорение (Авто)</span>
               </label>
             </div>
           </div>
@@ -536,6 +651,9 @@
               <span id="batchQueueSummary" class="muted">0 / 0</span>
             </div>
             <div id="batchJobsList" class="batch-jobs-list"></div>
+            <button id="downloadBatchZipBtn" type="button" class="btn btn-primary btn-sm btn-full hidden" style="margin-top:10px">
+              📦 Скачать весь пакет в ZIP (MP4 + описания)
+            </button>
           </div>
 
           <div id="renderError" class="alert alert-error hidden"></div>
@@ -563,7 +681,10 @@
     <section id="historySection" class="history-section">
       <div class="section-head">
         <h2>Готовые видео</h2>
-        <span id="historyCount" class="muted">0 роликов</span>
+        <div class="section-head-right">
+          <span id="historyCount" class="muted">0 роликов</span>
+          <button id="exportHistoryZipBtn" type="button" class="btn btn-sm btn-secondary hidden">📦 Скачать всё в ZIP</button>
+        </div>
       </div>
       <div id="historyEmpty" class="history-empty">
         Здесь появятся все нарезанные ролики — их можно пересмотреть и скачать в любой момент.
@@ -603,6 +724,29 @@
             <option value="gemini-4-carbon">Gemini 4 Carbon (флагманская модель)</option>
             <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (ультрабыстрая и экономная)</option>
           </select>
+        </div>
+
+        <div class="field-group">
+          <label for="cookiesBrowserSelect">YouTube Cookies (защита от 429 / «не бот» / 18+)</label>
+          <select id="cookiesBrowserSelect">
+            <option value="">Не использовать браузер</option>
+            <option value="chrome">Google Chrome</option>
+            <option value="edge">Microsoft Edge</option>
+            <option value="firefox">Mozilla Firefox</option>
+            <option value="brave">Brave</option>
+            <option value="opera">Opera</option>
+          </select>
+          <div class="cookies-file-row">
+            <input id="cookiesFileInput" type="file" accept=".txt" class="hidden" />
+            <button id="uploadCookiesBtn" type="button" class="btn btn-sm btn-secondary">Загрузить cookies.txt</button>
+            <button id="deleteCookiesBtn" type="button" class="btn btn-sm btn-ghost hidden">Удалить файл</button>
+            <span id="cookiesFileStatus" class="field-hint">cookies.txt не загружен</span>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="proxyUrlInput">Прокси для YouTube (опционально)</label>
+          <input id="proxyUrlInput" type="text" placeholder="http://user:pass@host:port или socks5://..." autocomplete="off" />
         </div>
 
         <div class="cache-modal-box">

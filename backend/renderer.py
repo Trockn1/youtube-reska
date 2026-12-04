@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import threading
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -18,6 +19,76 @@ from .reframe_service import (
 )
 from .silence_service import apply_silence_removal
 from .youtube_service import get_ffmpeg_exe
+
+
+_ENCODER_LOCK = threading.Lock()
+_DETECTED_ENCODER: Optional[tuple[str, list[str]]] = None
+
+
+def detect_best_video_encoder(ffmpeg_exe: Optional[str] = None) -> tuple[str, list[str]]:
+    """
+    Probe hardware H.264 encoders (NVENC -> QSV -> AMF) with a 1-frame real smoke test
+    so we never select a broken GPU driver. Falls back to reliable CPU libx264.
+    """
+    global _DETECTED_ENCODER
+    with _ENCODER_LOCK:
+        if _DETECTED_ENCODER is not None:
+            return _DETECTED_ENCODER
+
+        exe = ffmpeg_exe or get_ffmpeg_exe()
+        candidates: list[tuple[str, list[str]]] = [
+            ("h264_nvenc", ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "22", "-pix_fmt", "yuv420p"]),
+            ("h264_qsv", ["-c:v", "h264_qsv", "-preset", "fast", "-global_quality", "22", "-pix_fmt", "yuv420p"]),
+            (
+                "h264_amf",
+                ["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22", "-pix_fmt", "yuv420p"],
+            ),
+        ]
+
+        for name, enc_args in candidates:
+            cmd = [
+                exe,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=256x144:d=0.1:r=30",
+                "-frames:v",
+                "1",
+                *enc_args,
+                "-f",
+                "null",
+                "-",
+            ]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=8,
+                )
+                if proc.returncode == 0:
+                    _DETECTED_ENCODER = (name, enc_args)
+                    return _DETECTED_ENCODER
+            except Exception:
+                continue
+
+        _DETECTED_ENCODER = (
+            "libx264",
+            ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p"],
+        )
+        return _DETECTED_ENCODER
+
+
+def _resolve_encoder_args(ffmpeg_exe: str, encoder_mode: str = "auto") -> tuple[str, list[str]]:
+    if encoder_mode == "cpu":
+        return "libx264", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p"]
+    return detect_best_video_encoder(ffmpeg_exe)
 
 
 def _probe_has_audio(ffmpeg_exe: str, source_path: Path) -> bool:
@@ -42,6 +113,55 @@ def _format_ass_time(seconds: float) -> str:
     m = total_m % 60
     h = total_m // 60
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def _format_srt_time(seconds: float) -> str:
+    seconds = max(0.0, seconds)
+    total_ms = int(round(seconds * 1000))
+    ms = total_ms % 1000
+    total_s = total_ms // 1000
+    s = total_s % 60
+    total_m = total_s // 60
+    m = total_m % 60
+    h = total_m // 60
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def generate_srt_text(
+    clips: list[RenderClipInput],
+    transcript: list[TranscriptCue],
+    speed: float = 1.0,
+) -> str:
+    """Export standard SRT subtitle text synced to the selected clips and playback speed."""
+    speed = max(0.9, min(1.25, float(speed or 1.0)))
+    rows: list[tuple[float, float, str]] = []
+    offset = 0.0
+
+    for clip in clips:
+        c_start = float(clip.start)
+        c_end = float(clip.end)
+        c_dur = max(0.0, c_end - c_start)
+        if c_dur <= 0:
+            continue
+        for cue in transcript:
+            if cue.end <= c_start or cue.start >= c_end:
+                continue
+            ov_s = max(cue.start, c_start)
+            ov_e = min(cue.end, c_end)
+            if ov_e - ov_s < 0.1:
+                continue
+            ns = (offset + (ov_s - c_start)) / speed
+            ne = (offset + (ov_e - c_start)) / speed
+            txt = cue.text.strip()
+            if txt:
+                rows.append((ns, max(ne, ns + 0.15), txt))
+        offset += c_dur
+
+    rows.sort(key=lambda r: r[0])
+    blocks: list[str] = []
+    for idx, (s, e, txt) in enumerate(rows, start=1):
+        blocks.append(f"{idx}\n{_format_srt_time(s)} --> {_format_srt_time(e)}\n{txt}\n")
+    return "\n".join(blocks)
 
 
 def _escape_ass_text(text: str) -> str:
@@ -116,10 +236,6 @@ def _extract_cue_timed_words(
     offset: float,
     speed: float,
 ) -> list[tuple[float, float, str]]:
-    """
-    Use exact word-level timestamps (`cue.words`) when present and consistent with `cue.text`;
-    otherwise estimate word timings proportionally across the clipped cue span.
-    """
     if cue.words:
         joined = " ".join(w.word.strip() for w in cue.words if w.word.strip())
         if joined.lower() == cue.text.strip().lower():
@@ -155,7 +271,6 @@ def _build_word_highlight_dialogues(
     pop_animation: bool,
     is_hormozi: bool = False,
 ) -> list[tuple[float, float, str]]:
-    """Render word-by-word highlighted dialogues with exact timestamps and optional pop animation."""
     if not chunk:
         return []
 
@@ -184,7 +299,6 @@ def _build_word_highlight_dialogues(
             else:
                 styled_parts.append(esc)
 
-        # Avoid micro-gaps inside the same phrase so subtitles never flicker between words
         next_start = chunk[active_idx + 1][0] if active_idx + 1 < len(chunk) else we
         seg_end = max(we, next_start) if (next_start - we) < 0.25 else we
         rows.append((ws, seg_end, " ".join(styled_parts)))
@@ -244,7 +358,6 @@ def generate_ass_overlay(
     if not chunk_events and not has_hook:
         return None
 
-    # Sort chunks chronologically and clamp chunk-to-chunk overlaps cleanly
     chunk_events.sort(key=lambda ch: ch[0][0])
     for i in range(len(chunk_events) - 1):
         cur_ch = chunk_events[i]
@@ -357,11 +470,23 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 def _escape_ffmpeg_filter_path(path: Path) -> str:
-    """Escape file path for FFmpeg libass filter reliably across Windows and POSIX."""
     p = path.resolve().as_posix()
     p = p.replace(":", r"\:")
     p = p.replace("'", r"\'")
     return p
+
+
+def _watermark_overlay_coords(position: str, aspect_ratio: str) -> str:
+    pad_x = 42 if aspect_ratio == "9:16" else 48
+    pad_top = 48 if aspect_ratio == "9:16" else 36
+    pad_bot = 160 if aspect_ratio == "9:16" else 48
+    if position == "top_left":
+        return f"x={pad_x}:y={pad_top}"
+    if position == "bottom_left":
+        return f"x={pad_x}:y=H-h-{pad_bot}"
+    if position == "bottom_right":
+        return f"x=W-w-{pad_x}:y=H-h-{pad_bot}"
+    return f"x=W-w-{pad_x}:y={pad_top}"
 
 
 def render_short_video(
@@ -381,13 +506,27 @@ def render_short_video(
     silence_threshold_db: float = -32.0,
     min_silence_sec: float = 0.55,
     audio_crossfade: bool = True,
+    loudnorm: bool = False,
+    music_path: Optional[Path] = None,
+    music_volume_db: float = -22.0,
+    music_ducking: bool = True,
+    watermark_path: Optional[Path] = None,
+    watermark_position: str = "top_right",
+    watermark_opacity: float = 0.75,
+    watermark_scale: float = 0.15,
+    encoder_mode: str = "auto",
     uniqualization: Optional[UniqualizationOptions] = None,
     short_title: str = "",
     transcript: Optional[list[TranscriptCue]] = None,
     clip_sources: Optional[list[tuple[Path, float, float]]] = None,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    meta_out: Optional[dict] = None,
 ) -> float:
-    """Cut, optionally remove silences, auto-reframe/split-screen, uniqualize, burn ASS captions, and output MP4."""
+    """
+    Full studio FFmpeg render pipeline:
+    jump-cut silence removal, Smart Face Reframe / Split-Screen, uniqualization + Ken Burns,
+    background music auto-ducking, -14 LUFS loudnorm, channel PNG watermark, ASS captions, GPU/CPU encoding.
+    """
     valid_pairs: list[tuple[RenderClipInput, tuple[Path, float, float]]] = []
     if clip_sources is not None:
         if len(clip_sources) != len(clips):
@@ -409,7 +548,6 @@ def render_short_video(
     probe_paths = {src[0] for _, src in valid_pairs}
     has_audio = all(_probe_has_audio(ffmpeg_exe, p) for p in probe_paths)
 
-    # Optional Jump-Cut Silence Removal (keeps subtitles 100% synced!)
     if remove_silence and has_audio:
         if progress_cb:
             progress_cb(48, "Поиск и вырезание пауз тишины (Jump-Cut)...")
@@ -434,7 +572,6 @@ def render_short_video(
             f"Итоговая длительность ({final_duration:.1f} с при темпе {speed:.2f}×) превышает лимит 60 секунд."
         )
 
-    # Optional Smart Face Tracking / Split-Screen analysis per clip (9:16 only)
     per_clip_tracks: list[Optional[dict]] = [None] * len(valid_pairs)
     use_per_clip_reframe = aspect_ratio == "9:16" and crop_mode in ("smart", "split")
     if use_per_clip_reframe:
@@ -449,9 +586,16 @@ def render_short_video(
                 sample_fps=2.2,
             )
 
+    encoder_name, encoder_args = _resolve_encoder_args(ffmpeg_exe, encoder_mode=encoder_mode)
+    if meta_out is not None:
+        meta_out["encoder_used"] = encoder_name
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ass_path: Optional[Path] = None
     top_hook_text = short_title if (uniq_on and uniq.top_hook_banner) else None
+
+    use_music = bool(music_path and music_path.exists())
+    use_watermark = bool(watermark_path and watermark_path.exists())
 
     try:
         if (burn_subtitles and transcript) or top_hook_text:
@@ -479,6 +623,19 @@ def render_short_video(
             dur = round(max(0.3, local_end - local_start), 3)
             cmd.extend(["-ss", f"{max(0.0, local_start):.3f}", "-t", f"{dur:.3f}", "-i", str(media_path)])
 
+        next_input_idx = len(valid_pairs)
+        music_idx: Optional[int] = None
+        if use_music and music_path is not None:
+            music_idx = next_input_idx
+            cmd.extend(["-stream_loop", "-1", "-i", str(music_path)])
+            next_input_idx += 1
+
+        wm_idx: Optional[int] = None
+        if use_watermark and watermark_path is not None:
+            wm_idx = next_input_idx
+            cmd.extend(["-i", str(watermark_path)])
+            next_input_idx += 1
+
         filter_parts: list[str] = []
         concat_inputs: list[str] = []
         n = len(valid_pairs)
@@ -502,7 +659,6 @@ def render_short_video(
                 else:
                     src_w = float(track.get("src_w") or 1920)
                     src_h = float(track.get("src_h") or 1080)
-                    # Only apply horizontal pan when source is wider than 9:16
                     if (src_w / max(1.0, src_h)) > (1080.0 / 1920.0 + 0.04):
                         x_expr = build_smart_crop_x_expr(track.get("keyframes") or [(0.0, 0.5)])
                         filter_parts.append(
@@ -534,7 +690,7 @@ def render_short_video(
 
         target_w, target_h = (1080, 1920) if aspect_ratio == "9:16" else (1920, 1080)
 
-        # 1) Format aspect ratio (if not already reframed per-clip)
+        # 1) Format aspect ratio
         if use_per_clip_reframe:
             cur_v = "catv"
         elif aspect_ratio == "9:16":
@@ -575,6 +731,13 @@ def render_short_video(
                     v_ops.append("eq=contrast=1.05:saturation=1.12:brightness=0.015,hue=h=3,unsharp=5:5:0.35:5:5:0.0")
             if abs(speed - 1.0) > 0.005:
                 v_ops.append(f"setpts=PTS/{speed:.4f},fps=30")
+            if uniq.ken_burns:
+                # Smooth subtle dynamic zoom from 1.00x to 1.07x across output frames
+                total_frames = max(30, int(round(final_duration * 30)))
+                step_z = 0.07 / total_frames
+                v_ops.append(
+                    f"zoompan=z='min(1+{step_z:.6f}*on,1.07)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={target_w}x{target_h}:fps=30,setsar=1"
+                )
 
             if v_ops:
                 filter_parts.append(f"[{cur_v}]{','.join(v_ops)}[uniqv]")
@@ -607,7 +770,47 @@ def render_short_video(
                 )
                 cur_v = "progv"
 
-        # 3) Burn ASS captions & optional top hook banner
+        # 3) Background music mixing with optional auto-ducking (sidechaincompress)
+        if music_idx is not None:
+            fade_out_d = min(1.2, max(0.2, final_duration * 0.25))
+            fade_out_st = max(0.0, final_duration - fade_out_d)
+            filter_parts.append(
+                f"[{music_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"atrim=0:{final_duration:.3f},asetpts=PTS-STARTPTS,"
+                f"volume={music_volume_db:.1f}dB,"
+                f"afade=t=in:st=0:d=0.45,afade=t=out:st={fade_out_st:.3f}:d={fade_out_d:.3f}[bgm]"
+            )
+            if has_audio:
+                if music_ducking:
+                    filter_parts.append(f"[{cur_a}]asplit=2[spmix][spsc]")
+                    filter_parts.append(
+                        "[bgm][spsc]sidechaincompress=threshold=0.025:ratio=6:attack=40:release=320[bgmduck]"
+                    )
+                    filter_parts.append("[spmix][bgmduck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[mixa]")
+                else:
+                    filter_parts.append(f"[{cur_a}][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[mixa]")
+                cur_a = "mixa"
+            else:
+                cur_a = "bgm"
+                has_audio = True
+
+        # 4) Standard -14 LUFS loudness normalization for Shorts/Reels/TikTok
+        if loudnorm and has_audio:
+            filter_parts.append(f"[{cur_a}]loudnorm=I=-14:TP=-1.5:LRA=11[norma]")
+            cur_a = "norma"
+
+        # 5) Channel Watermark / Logo (PNG) overlay
+        if wm_idx is not None:
+            wm_w = max(64, int(round(target_w * max(0.06, min(0.35, watermark_scale)))))
+            wm_alpha = max(0.15, min(1.0, float(watermark_opacity)))
+            coords = _watermark_overlay_coords(watermark_position, aspect_ratio)
+            filter_parts.append(
+                f"[{wm_idx}:v]scale={wm_w}:-1,format=rgba,colorchannelmixer=aa={wm_alpha:.2f}[wm]"
+            )
+            filter_parts.append(f"[{cur_v}][wm]overlay={coords}[wmv]")
+            cur_v = "wmv"
+
+        # 6) Burn ASS captions & optional top hook banner
         if ass_path and ass_path.exists():
             esc_ass = _escape_ffmpeg_filter_path(ass_path)
             filter_parts.append(f"[{cur_v}]ass='{esc_ass}'[subv]")
@@ -633,14 +836,7 @@ def render_short_video(
 
         cmd.extend(
             [
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "21",
-                "-pix_fmt",
-                "yuv420p",
+                *encoder_args,
                 "-movflags",
                 "+faststart",
                 str(output_path),
@@ -648,10 +844,8 @@ def render_short_video(
         )
 
         if progress_cb:
-            progress_cb(
-                54,
-                "Уникализация и кодирование видео (FFmpeg)..." if uniq_on else "Монтаж и кодирование видео (FFmpeg)...",
-            )
+            enc_tag = f"GPU {encoder_name}" if encoder_name != "libx264" else "CPU libx264"
+            progress_cb(54, f"Кодирование видео ({enc_tag})...")
 
         time_re = re.compile(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
         proc = subprocess.Popen(

@@ -24,6 +24,35 @@ SUPPORTED_SUBTITLE_FONTS = [
     "Montserrat",
 ]
 
+NICHE_PRESETS: dict[str, dict[str, str]] = {
+    "general": {
+        "label": "Универсальный (виральные хуки)",
+        "instruction": "Выбирай самые цепляющие, эмоциональные и самодостаточные моменты с сильным хуком в первые 3 секунды.",
+    },
+    "podcast": {
+        "label": "Подкаст / Интервью (инсайты)",
+        "instruction": "Фокус на глубоких инсайтах, спорных утверждениях, личных историях и неожиданных признаниях гостей. Сохраняй целостность аргумента.",
+    },
+    "humor": {
+        "label": "Юмор / Стримы / Мемы",
+        "instruction": "Ищи самые смешные моменты, панчлайны, неловкие ситуации, живые реакции и резкие повороты диалога.",
+    },
+    "education": {
+        "label": "Обучение / Гайды / Разбор",
+        "instruction": "Выбирай конкретные пошаговые советы, лайфхаки, разоблачения мифов и чёткие объяснения сложных вещей простыми словами.",
+    },
+    "business": {
+        "label": "Бизнес / Деньги / Мотивация",
+        "instruction": "Ищи жёсткие инсайты про деньги, ошибки предпринимателей, конкретные цифры, кейсы и сильные мотивационные тезисы.",
+    },
+    "custom": {
+        "label": "Свой промпт",
+        "instruction": "",
+    },
+}
+
+SUPPORTED_COOKIE_BROWSERS = ["chrome", "edge", "firefox", "brave", "opera", "chromium", "safari"]
+
 
 class WordTiming(BaseModel):
     start: float
@@ -67,6 +96,9 @@ class ShortPack(BaseModel):
     summary: str
     score: int = Field(default=85, ge=1, le=100)
     clips: list[ClipSegment] = Field(default_factory=list)
+    description: str = ""
+    hashtags: list[str] = Field(default_factory=list)
+    pinned_comment: str = ""
 
 
 class AnalyzeRequest(BaseModel):
@@ -74,8 +106,12 @@ class AnalyzeRequest(BaseModel):
     target_duration: int = Field(default=55, ge=15, le=60)
     mode: Literal["auto", "ai", "local"] = "auto"
     shorts_count: int = Field(default=1, ge=1, le=5)
+    niche_preset: str = "general"
+    custom_prompt: Optional[str] = None
     gemini_api_key: Optional[str] = None
     gemini_model: str = DEFAULT_GEMINI_MODEL
+    cookies_browser: Optional[str] = None
+    proxy_url: Optional[str] = None
 
 
 class VideoMeta(BaseModel):
@@ -86,6 +122,8 @@ class VideoMeta(BaseModel):
     duration: float
     thumbnail: str
     view_count: Optional[int] = None
+    source_type: Literal["youtube", "local"] = "youtube"
+    local_media_url: Optional[str] = None
     has_transcript: bool = False
     transcript_language: Optional[str] = None
     transcript_source: Optional[Literal["youtube", "whisper"]] = None
@@ -110,14 +148,19 @@ class AnalyzeResponse(BaseModel):
 class TranscribeRequest(BaseModel):
     url: str
     video_id: str
+    source_type: Literal["youtube", "local"] = "youtube"
     model_size: Literal["tiny", "base", "small"] = "base"
     language: Optional[str] = None
     reanalyze: bool = True
     target_duration: int = Field(default=55, ge=15, le=60)
     mode: Literal["auto", "ai", "local"] = "auto"
     shorts_count: int = Field(default=1, ge=1, le=5)
+    niche_preset: str = "general"
+    custom_prompt: Optional[str] = None
     gemini_api_key: Optional[str] = None
     gemini_model: str = DEFAULT_GEMINI_MODEL
+    cookies_browser: Optional[str] = None
+    proxy_url: Optional[str] = None
 
 
 class TranscribeJob(BaseModel):
@@ -142,6 +185,7 @@ class UniqualizationOptions(BaseModel):
     preset: Literal["off", "soft", "strong", "custom"] = "soft"
     mirror_flip: bool = False
     zoom_crop: bool = True
+    ken_burns: bool = False
     color_grade: bool = True
     speed: float = Field(default=1.04, ge=0.9, le=1.25)
     audio_pitch: bool = True
@@ -152,6 +196,7 @@ class UniqualizationOptions(BaseModel):
 
 CropMode = Literal["crop", "blur", "smart", "split"]
 SubtitleStyle = Literal["classic", "karaoke", "hormozi", "neon_box"]
+WatermarkPosition = Literal["top_left", "top_right", "bottom_left", "bottom_right"]
 
 
 class RenderRequest(BaseModel):
@@ -159,6 +204,7 @@ class RenderRequest(BaseModel):
     video_id: str
     video_title: str
     short_title: str
+    source_type: Literal["youtube", "local"] = "youtube"
     video_duration: Optional[float] = None
     clips: list[RenderClipInput]
     aspect_ratio: Literal["9:16", "16:9"] = "9:16"
@@ -174,7 +220,21 @@ class RenderRequest(BaseModel):
     silence_threshold_db: float = Field(default=-32.0, ge=-50.0, le=-15.0)
     min_silence_sec: float = Field(default=0.55, ge=0.25, le=2.0)
     audio_crossfade: bool = True
+    loudnorm: bool = False
+    music_file: Optional[str] = None
+    music_volume_db: float = Field(default=-22.0, ge=-40.0, le=-6.0)
+    music_ducking: bool = True
+    watermark_file: Optional[str] = None
+    watermark_position: WatermarkPosition = "top_right"
+    watermark_opacity: float = Field(default=0.75, ge=0.15, le=1.0)
+    watermark_scale: float = Field(default=0.15, ge=0.06, le=0.35)
+    encoder_mode: Literal["auto", "cpu"] = "auto"
     partial_download: bool = True
+    cookies_browser: Optional[str] = None
+    proxy_url: Optional[str] = None
+    description: str = ""
+    hashtags: list[str] = Field(default_factory=list)
+    pinned_comment: str = ""
     uniqualization: UniqualizationOptions = Field(default_factory=UniqualizationOptions)
     transcript: list[TranscriptCue] = Field(default_factory=list)
 
@@ -183,12 +243,16 @@ class BatchRenderItem(BaseModel):
     pack_id: Optional[str] = None
     short_title: str
     clips: list[RenderClipInput]
+    description: str = ""
+    hashtags: list[str] = Field(default_factory=list)
+    pinned_comment: str = ""
 
 
 class BatchRenderRequest(BaseModel):
     url: str
     video_id: str
     video_title: str
+    source_type: Literal["youtube", "local"] = "youtube"
     video_duration: Optional[float] = None
     items: list[BatchRenderItem]
     aspect_ratio: Literal["9:16", "16:9"] = "9:16"
@@ -204,7 +268,18 @@ class BatchRenderRequest(BaseModel):
     silence_threshold_db: float = Field(default=-32.0, ge=-50.0, le=-15.0)
     min_silence_sec: float = Field(default=0.55, ge=0.25, le=2.0)
     audio_crossfade: bool = True
+    loudnorm: bool = False
+    music_file: Optional[str] = None
+    music_volume_db: float = Field(default=-22.0, ge=-40.0, le=-6.0)
+    music_ducking: bool = True
+    watermark_file: Optional[str] = None
+    watermark_position: WatermarkPosition = "top_right"
+    watermark_opacity: float = Field(default=0.75, ge=0.15, le=1.0)
+    watermark_scale: float = Field(default=0.15, ge=0.06, le=0.35)
+    encoder_mode: Literal["auto", "cpu"] = "auto"
     partial_download: bool = True
+    cookies_browser: Optional[str] = None
+    proxy_url: Optional[str] = None
     uniqualization: UniqualizationOptions = Field(default_factory=UniqualizationOptions)
     transcript: list[TranscriptCue] = Field(default_factory=list)
 
@@ -220,6 +295,7 @@ class RenderJob(BaseModel):
     output_url: Optional[str] = None
     download_filename: Optional[str] = None
     duration: Optional[float] = None
+    encoder_used: Optional[str] = None
     aspect_ratio: str = "9:16"
     crop_mode: str = "smart"
     burn_subtitles: bool = True
@@ -228,12 +304,27 @@ class RenderJob(BaseModel):
     short_title: str = ""
     video_title: str = ""
     video_id: str = ""
+    description: str = ""
+    hashtags: list[str] = Field(default_factory=list)
+    pinned_comment: str = ""
     created_at: str = ""
 
 
 class BatchRenderResponse(BaseModel):
     batch_id: str
     jobs: list[RenderJob]
+
+
+class ExportSrtRequest(BaseModel):
+    short_title: str = "subtitles"
+    clips: list[RenderClipInput]
+    transcript: list[TranscriptCue] = Field(default_factory=list)
+    speed: float = Field(default=1.0, ge=0.9, le=1.25)
+
+
+class ExportZipRequest(BaseModel):
+    job_ids: list[str]
+    archive_name: str = "clippulse_shorts"
 
 
 class CacheStats(BaseModel):

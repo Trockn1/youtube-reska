@@ -1,14 +1,18 @@
 (() => {
   const STORAGE_KEY = "clippulse_gemini_api_key";
   const STORAGE_MODEL = "clippulse_gemini_model";
+  const STORAGE_COOKIES_BROWSER = "clippulse_cookies_browser";
+  const STORAGE_PROXY = "clippulse_proxy_url";
   const DEFAULT_MODEL = "gemini-4-hydrogen";
   const LEGACY_PREFIXES = ["gemini-2.5", "gemini-2.0", "gemini-1.5", "gemini-1.0"];
 
   const state = {
-    analysis: null, // AnalyzeResponse
-    packs: [], // ShortPack[]
+    sourceMode: "youtube",
+    localFile: null,
+    analysis: null,
+    packs: [],
     activePackIndex: 0,
-    clips: [], // active pack clips
+    clips: [],
     activeEditorTab: "clips",
     subsFilter: "active_clips",
     aspectRatio: "9:16",
@@ -23,6 +27,15 @@
     removeSilence: false,
     silenceThresholdDb: -32.0,
     minSilenceSec: 0.55,
+    loudnorm: false,
+    musicFile: "",
+    musicVolumeDb: -22,
+    musicDucking: true,
+    watermarkFile: "",
+    watermarkPosition: "top_right",
+    watermarkOpacity: 0.75,
+    encoderMode: "auto",
+    detectedEncoder: "libx264",
     partialDownload: true,
     audioCrossfade: true,
     livePreviewTimer: null,
@@ -32,6 +45,7 @@
       preset: "soft",
       mirror_flip: false,
       zoom_crop: true,
+      ken_burns: false,
       color_grade: true,
       speed: 1.04,
       audio_pitch: true,
@@ -40,18 +54,20 @@
       strip_metadata: true,
     },
     hasEnvGeminiKey: false,
+    hasCookiesFile: false,
     whisperAvailable: false,
+    historyItems: [],
     pollTimer: null,
     activeJobId: null,
     batchPollTimer: null,
     batchJobs: [],
     whisperPollTimer: null,
-    // YouTube IFrame preview state
     ytApiReady: false,
     ytPlayer: null,
     ytPlayerVideoId: null,
     ytStopAt: null,
     ytWatchTimer: null,
+    localStopAt: null,
   };
 
   const UNIQ_PRESETS = {
@@ -60,6 +76,7 @@
       preset: "off",
       mirror_flip: false,
       zoom_crop: false,
+      ken_burns: false,
       color_grade: false,
       speed: 1.0,
       audio_pitch: false,
@@ -72,6 +89,7 @@
       preset: "soft",
       mirror_flip: false,
       zoom_crop: true,
+      ken_burns: false,
       color_grade: true,
       speed: 1.04,
       audio_pitch: true,
@@ -84,6 +102,7 @@
       preset: "strong",
       mirror_flip: true,
       zoom_crop: true,
+      ken_burns: true,
       color_grade: true,
       speed: 1.08,
       audio_pitch: true,
@@ -96,16 +115,26 @@
   const $ = (id) => document.getElementById(id);
 
   const els = {
+    gpuBadge: $("gpuBadge"),
     cacheBtn: $("cacheBtn"),
     cacheStatusText: $("cacheStatusText"),
     openSettingsBtn: $("openSettingsBtn"),
     aiStatusDot: $("aiStatusDot"),
     aiStatusText: $("aiStatusText"),
+    sourceModeTabs: $("sourceModeTabs"),
+    youtubeSourceRow: $("youtubeSourceRow"),
+    localSourceRow: $("localSourceRow"),
+    localFileInput: $("localFileInput"),
+    pickLocalFileBtn: $("pickLocalFileBtn"),
+    localFileName: $("localFileName"),
     analyzeForm: $("analyzeForm"),
     youtubeUrl: $("youtubeUrl"),
     clearUrlBtn: $("clearUrlBtn"),
     targetDuration: $("targetDuration"),
     shortsCount: $("shortsCount"),
+    nichePreset: $("nichePreset"),
+    customPromptRow: $("customPromptRow"),
+    customPromptInput: $("customPromptInput"),
     analysisMode: $("analysisMode"),
     analyzeBtn: $("analyzeBtn"),
     analyzeSpinner: $("analyzeSpinner"),
@@ -117,6 +146,8 @@
     videoThumb: $("videoThumb"),
     activatePlayerBtn: $("activatePlayerBtn"),
     ytPlayerContainer: $("ytPlayerContainer"),
+    localPlayerContainer: $("localPlayerContainer"),
+    localPreviewVideo: $("localPreviewVideo"),
     ytTimeReadout: $("ytTimeReadout"),
     ytPreviewLabel: $("ytPreviewLabel"),
     ytStopBtn: $("ytStopBtn"),
@@ -145,6 +176,12 @@
     subsCountBadge: $("subsCountBadge"),
     clipsTabPane: $("clipsTabPane"),
     subtitlesTabPane: $("subtitlesTabPane"),
+    publishTabPane: $("publishTabPane"),
+    publishDescInput: $("publishDescInput"),
+    publishTagsInput: $("publishTagsInput"),
+    publishPinnedInput: $("publishPinnedInput"),
+    copyPublishBtn: $("copyPublishBtn"),
+    exportSrtBtn: $("exportSrtBtn"),
 
     totalDurationMeter: $("totalDurationMeter"),
     totalDurationText: $("totalDurationText"),
@@ -179,6 +216,7 @@
     liveMainImg: $("liveMainImg"),
     liveFaceGuide: $("liveFaceGuide"),
     liveProgressBar: $("liveProgressBar"),
+    liveWatermarkImg: $("liveWatermarkImg"),
     liveHookBanner: $("liveHookBanner"),
     liveSubStage: $("liveSubStage"),
     liveSubText: $("liveSubText"),
@@ -199,14 +237,32 @@
     uniqDetailsBox: $("uniqDetailsBox"),
     uniqColor: $("uniqColor"),
     uniqZoom: $("uniqZoom"),
+    uniqKenBurns: $("uniqKenBurns"),
     uniqFlip: $("uniqFlip"),
     uniqPitch: $("uniqPitch"),
     uniqProgress: $("uniqProgress"),
     uniqBanner: $("uniqBanner"),
     uniqMeta: $("uniqMeta"),
     uniqSpeedGroup: $("uniqSpeedGroup"),
+    musicFileSelect: $("musicFileSelect"),
+    musicUploadInput: $("musicUploadInput"),
+    uploadMusicBtn: $("uploadMusicBtn"),
+    musicControlsRow: $("musicControlsRow"),
+    musicVolReadout: $("musicVolReadout"),
+    musicVolumeSlider: $("musicVolumeSlider"),
+    musicDuckingCheck: $("musicDuckingCheck"),
+    loudnormCheck: $("loudnormCheck"),
+    watermarkFileSelect: $("watermarkFileSelect"),
+    watermarkUploadInput: $("watermarkUploadInput"),
+    uploadWatermarkBtn: $("uploadWatermarkBtn"),
+    watermarkControlsRow: $("watermarkControlsRow"),
+    watermarkPosGroup: $("watermarkPosGroup"),
+    wmOpacityReadout: $("wmOpacityReadout"),
+    wmOpacitySlider: $("wmOpacitySlider"),
     partialDownloadCheck: $("partialDownloadCheck"),
     audioCrossfadeCheck: $("audioCrossfadeCheck"),
+    gpuAutoCheck: $("gpuAutoCheck"),
+    gpuCheckLabel: $("gpuCheckLabel"),
     renderBtn: $("renderBtn"),
     renderBatchPanelBtn: $("renderBatchPanelBtn"),
     renderProgressBox: $("renderProgressBox"),
@@ -216,6 +272,7 @@
     batchQueueBox: $("batchQueueBox"),
     batchQueueSummary: $("batchQueueSummary"),
     batchJobsList: $("batchJobsList"),
+    downloadBatchZipBtn: $("downloadBatchZipBtn"),
     renderError: $("renderError"),
     outputPreviewBox: $("outputPreviewBox"),
     outputMeta: $("outputMeta"),
@@ -224,6 +281,7 @@
     downloadLink: $("downloadLink"),
 
     historyCount: $("historyCount"),
+    exportHistoryZipBtn: $("exportHistoryZipBtn"),
     historyEmpty: $("historyEmpty"),
     historyGrid: $("historyGrid"),
 
@@ -232,6 +290,12 @@
     geminiKeyInput: $("geminiKeyInput"),
     toggleKeyVisibility: $("toggleKeyVisibility"),
     geminiModelSelect: $("geminiModelSelect"),
+    cookiesBrowserSelect: $("cookiesBrowserSelect"),
+    cookiesFileInput: $("cookiesFileInput"),
+    uploadCookiesBtn: $("uploadCookiesBtn"),
+    deleteCookiesBtn: $("deleteCookiesBtn"),
+    cookiesFileStatus: $("cookiesFileStatus"),
+    proxyUrlInput: $("proxyUrlInput"),
     modalCacheInfo: $("modalCacheInfo"),
     modalClearCacheBtn: $("modalClearCacheBtn"),
     clearKeyBtn: $("clearKeyBtn"),
@@ -313,11 +377,26 @@
       .reduce((acc, c) => acc + Math.max(0, c.end - c.start), 0);
   }
 
+  function getSavedCookiesBrowser() {
+    return (localStorage.getItem(STORAGE_COOKIES_BROWSER) || "").trim();
+  }
+
+  function getSavedProxy() {
+    return (localStorage.getItem(STORAGE_PROXY) || "").trim();
+  }
+
   function saveCurrentPackState() {
     if (!state.packs.length || !state.packs[state.activePackIndex]) return;
     const pack = state.packs[state.activePackIndex];
     pack.short_title = els.shortTitleInput.value.trim() || pack.short_title;
     pack.clips = state.clips;
+    pack.description = els.publishDescInput.value;
+    pack.hashtags = els.publishTagsInput.value
+      .split(/\s+/)
+      .map((t) => t.trim())
+      .filter(Boolean)
+      .map((t) => (t.startsWith("#") ? t : `#${t}`));
+    pack.pinned_comment = els.publishPinnedInput.value;
   }
 
   // ===== YouTube IFrame Player Preview =====
@@ -343,6 +422,7 @@
 
   function stopPreviewWatch() {
     state.ytStopAt = null;
+    state.localStopAt = null;
     els.ytStopBtn.classList.add("hidden");
   }
 
@@ -365,6 +445,11 @@
   }
 
   function getYouTubeCurrentTime() {
+    if (state.analysis?.video?.source_type === "local") {
+      const v = els.localPreviewVideo;
+      if (v && v.readyState >= 1) return Math.round(v.currentTime * 10) / 10;
+      return null;
+    }
     if (!state.ytPlayer || typeof state.ytPlayer.getCurrentTime !== "function") return null;
     try {
       const t = state.ytPlayer.getCurrentTime();
@@ -374,10 +459,47 @@
     }
   }
 
+  els.localPreviewVideo.addEventListener("timeupdate", () => {
+    const v = els.localPreviewVideo;
+    els.ytTimeReadout.textContent = formatTimePrecise(v.currentTime || 0);
+    if (state.localStopAt !== null && v.currentTime >= state.localStopAt) {
+      v.pause();
+      els.ytPreviewLabel.textContent = `Пауза на конце фрагмента (${formatTimePrecise(state.localStopAt)})`;
+      stopPreviewWatch();
+    }
+  });
+
   function previewRangeInPlayer(startSec, endSec = null, label = "") {
     if (!state.analysis || !state.analysis.video.video_id) return;
-    const videoId = state.analysis.video.video_id;
+    const vid = state.analysis.video;
 
+    if (vid.source_type === "local" && vid.local_media_url) {
+      els.thumbWrap.classList.add("hidden");
+      els.ytPlayerContainer.classList.add("hidden");
+      els.localPlayerContainer.classList.remove("hidden");
+      const v = els.localPreviewVideo;
+      if (!v.src || !v.src.includes(vid.local_media_url)) {
+        v.src = vid.local_media_url;
+      }
+      state.localStopAt = endSec !== null ? endSec : null;
+      els.ytStopBtn.classList.toggle("hidden", endSec === null);
+      els.ytPreviewLabel.textContent =
+        label ||
+        (endSec !== null
+          ? `Превью: ${formatTimePrecise(startSec)} – ${formatTimePrecise(endSec)}`
+          : `Переход к ${formatTimePrecise(startSec)}`);
+
+      const seekAndPlay = () => {
+        v.currentTime = Math.max(0, startSec);
+        v.play().catch(() => {});
+      };
+      if (v.readyState >= 1) seekAndPlay();
+      else v.addEventListener("loadedmetadata", seekAndPlay, { once: true });
+      return;
+    }
+
+    const videoId = vid.video_id;
+    els.localPlayerContainer.classList.add("hidden");
     els.thumbWrap.classList.add("hidden");
     els.ytPlayerContainer.classList.remove("hidden");
     els.openOnYtLink.href = `https://youtu.be/${videoId}?t=${Math.floor(Math.max(0, startSec))}`;
@@ -438,7 +560,9 @@
 
   els.ytStopBtn.addEventListener("click", () => {
     stopPreviewWatch();
-    if (state.ytPlayer && typeof state.ytPlayer.pauseVideo === "function") {
+    if (state.analysis?.video?.source_type === "local") {
+      els.localPreviewVideo.pause();
+    } else if (state.ytPlayer && typeof state.ytPlayer.pauseVideo === "function") {
       state.ytPlayer.pauseVideo();
     }
     els.ytPreviewLabel.textContent = "Пауза";
@@ -510,6 +634,9 @@
     state.clips = (pack.clips || []).map((c) => ({ ...c, enabled: c.enabled !== false }));
     pack.clips = state.clips;
     els.shortTitleInput.value = pack.short_title || state.analysis?.short_title || "";
+    els.publishDescInput.value = pack.description || "";
+    els.publishTagsInput.value = (pack.hashtags || []).join(" ");
+    els.publishPinnedInput.value = pack.pinned_comment || "";
     renderPacksBar();
     renderClipsList();
     renderTimeline();
@@ -584,21 +711,82 @@
     state.clips.forEach((clip, idx) => {
       if (!clip.enabled) return;
       const leftPct = (clip.start / dur) * 100;
-      const widthPct = Math.max(0.8, ((clip.end - clip.start) / dur) * 100);
+      const widthPct = Math.max(1.2, ((clip.end - clip.start) / dur) * 100);
       const bar = document.createElement("div");
       bar.className = "timeline-clip";
       bar.style.left = `${leftPct}%`;
       bar.style.width = `${Math.min(100 - leftPct, widthPct)}%`;
-      bar.title = `#${idx + 1}: ${clip.title} (${formatTime(clip.start)}–${formatTime(clip.end)}) — нажмите для превью`;
-      bar.addEventListener("click", () => {
-        previewRangeInPlayer(clip.start, clip.end, `#${idx + 1}: ${clip.title}`);
-        const card = els.clipsList.querySelector(`[data-clip-id="${clip.id}"]`);
-        if (card) {
-          card.scrollIntoView({ behavior: "smooth", block: "center" });
-          card.classList.add("highlight-flash");
-          setTimeout(() => card.classList.remove("highlight-flash"), 1100);
-        }
-      });
+      bar.title = `#${idx + 1}: ${clip.title} (${formatTime(clip.start)}–${formatTime(clip.end)}) — тяните края или кликните`;
+
+      const leftH = document.createElement("div");
+      leftH.className = "tl-handle left";
+      const rightH = document.createElement("div");
+      rightH.className = "tl-handle right";
+      bar.append(leftH, rightH);
+
+      let dragMode = null;
+      let startX = 0;
+      let origStart = clip.start;
+      let origEnd = clip.end;
+      let moved = false;
+
+      const onPointerDown = (e, mode) => {
+        e.stopPropagation();
+        dragMode = mode;
+        startX = e.clientX;
+        origStart = clip.start;
+        origEnd = clip.end;
+        moved = false;
+        bar.classList.add("dragging");
+
+        const rect = els.timelineClipsLayer.getBoundingClientRect();
+        const onMove = (ev) => {
+          const dx = ev.clientX - startX;
+          if (Math.abs(dx) > 3) moved = true;
+          const dt = (dx / Math.max(1, rect.width)) * dur;
+          if (dragMode === "left") {
+            clip.start = Math.round(Math.max(0, Math.min(origEnd - 1.5, origStart + dt)) * 10) / 10;
+          } else if (dragMode === "right") {
+            clip.end = Math.round(Math.min(dur, Math.max(origStart + 1.5, origEnd + dt)) * 10) / 10;
+          } else if (dragMode === "move") {
+            const len = origEnd - origStart;
+            const ns = Math.max(0, Math.min(dur - len, origStart + dt));
+            clip.start = Math.round(ns * 10) / 10;
+            clip.end = Math.round((ns + len) * 10) / 10;
+          }
+          const lp = (clip.start / dur) * 100;
+          const wp = Math.max(1.2, ((clip.end - clip.start) / dur) * 100);
+          bar.style.left = `${lp}%`;
+          bar.style.width = `${Math.min(100 - lp, wp)}%`;
+          updateDurationMeter();
+        };
+
+        const onUp = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          bar.classList.remove("dragging");
+          if (moved) {
+            renderClipsList();
+            renderTimeline();
+          } else {
+            previewRangeInPlayer(clip.start, clip.end, `#${idx + 1}: ${clip.title}`);
+            const card = els.clipsList.querySelector(`[data-clip-id="${clip.id}"]`);
+            if (card) {
+              card.scrollIntoView({ behavior: "smooth", block: "center" });
+              card.classList.add("highlight-flash");
+              setTimeout(() => card.classList.remove("highlight-flash"), 1100);
+            }
+          }
+        };
+
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+      };
+
+      leftH.addEventListener("pointerdown", (e) => onPointerDown(e, "left"));
+      rightH.addEventListener("pointerdown", (e) => onPointerDown(e, "right"));
+      bar.addEventListener("pointerdown", (e) => onPointerDown(e, "move"));
+
       els.timelineClipsLayer.appendChild(bar);
     });
   }
@@ -941,8 +1129,65 @@
       document.querySelectorAll(".editor-tab").forEach((b) => b.classList.toggle("active", b === tabBtn));
       els.clipsTabPane.classList.toggle("hidden", target !== "clips");
       els.subtitlesTabPane.classList.toggle("hidden", target !== "subtitles");
+      els.publishTabPane.classList.toggle("hidden", target !== "publish");
       if (target === "subtitles") renderSubtitlesEditor();
     });
+  });
+
+  // Publishing Copy & SRT Export
+  els.copyPublishBtn.addEventListener("click", async () => {
+    saveCurrentPackState();
+    const title = els.shortTitleInput.value.trim();
+    const desc = els.publishDescInput.value.trim();
+    const tags = els.publishTagsInput.value.trim();
+    const pinned = els.publishPinnedInput.value.trim();
+    const block = [
+      title ? `Заголовок:\n${title}` : "",
+      desc ? `\nОписание:\n${desc}` : "",
+      tags ? `\nХэштеги:\n${tags}` : "",
+      pinned ? `\nЗакреплённый комментарий:\n${pinned}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    try {
+      await navigator.clipboard.writeText(block);
+      const old = els.copyPublishBtn.textContent;
+      els.copyPublishBtn.textContent = "✓ Скопировано!";
+      setTimeout(() => (els.copyPublishBtn.textContent = old), 1500);
+    } catch (_) {}
+  });
+
+  els.exportSrtBtn.addEventListener("click", async () => {
+    if (!state.analysis) return;
+    const selected = state.clips
+      .filter((c) => c.enabled && c.end > c.start + 0.3)
+      .map((c) => ({ start: c.start, end: c.end, title: c.title }));
+    if (!selected.length) return;
+    try {
+      const resp = await fetch("/api/export/srt", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          short_title: els.shortTitleInput.value.trim() || "subtitles",
+          clips: selected,
+          transcript: state.analysis.transcript || [],
+          speed: getEffectiveSpeed(),
+        }),
+      });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        throw new Error(err.detail || "Не удалось экспортировать SRT.");
+      }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${(els.shortTitleInput.value.trim() || "subtitles").slice(0, 40)}.srt`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      showError(els.analyzeError, err.message);
+    }
   });
 
   els.subsFilterGroup.addEventListener("click", (e) => {
@@ -995,13 +1240,18 @@
         body: JSON.stringify({
           url: state.analysis.video.url,
           video_id: state.analysis.video.video_id,
+          source_type: state.analysis.video.source_type || "youtube",
           model_size: els.whisperModelSelect.value || "base",
           reanalyze: els.whisperReanalyzeCheck.checked,
           target_duration: parseInt(els.targetDuration.value, 10) || 55,
           mode: els.analysisMode.value,
           shorts_count: parseInt(els.shortsCount.value, 10) || 1,
+          niche_preset: els.nichePreset.value || "general",
+          custom_prompt: els.customPromptInput.value.trim() || null,
           gemini_api_key: getSavedKey() || null,
           gemini_model: getSavedModel(),
+          cookies_browser: getSavedCookiesBrowser() || null,
+          proxy_url: getSavedProxy() || null,
         }),
       });
       const job = await resp.json();
@@ -1116,6 +1366,10 @@
     }
     state.activePackIndex = 0;
 
+    els.ytPlayerContainer.classList.add("hidden");
+    els.localPlayerContainer.classList.add("hidden");
+    els.thumbWrap.classList.remove("hidden");
+    els.openOnYtLink.classList.toggle("hidden", data.video.source_type === "local");
     els.videoThumb.src = data.video.thumbnail || "";
     els.openOnYtLink.href = data.video.url || `https://youtu.be/${data.video.video_id}`;
     els.videoTitle.textContent = data.video.title;
@@ -1206,6 +1460,13 @@
 
     const uniqOn = state.uniq.enabled && state.uniq.preset !== "off";
     els.liveProgressBar.classList.toggle("hidden", !(uniqOn && state.uniq.progress_bar));
+    if (state.watermarkFile) {
+      els.liveWatermarkImg.src = `/api/assets/watermarks/${encodeURIComponent(state.watermarkFile)}`;
+      els.liveWatermarkImg.className = `live-watermark-img wm-${state.watermarkPosition}`;
+      els.liveWatermarkImg.style.opacity = String(state.watermarkOpacity);
+    } else {
+      els.liveWatermarkImg.classList.add("hidden");
+    }
     const showHook = uniqOn && state.uniq.top_hook_banner;
     els.liveHookBanner.classList.toggle("hidden", !showHook);
     if (showHook) {
@@ -1249,14 +1510,73 @@
     }, 620);
   }
 
-  // ===== Analyze Submit =====
+  // ===== Source Tabs, Niche Preset & Analyze Submit =====
+  els.sourceModeTabs.addEventListener("click", (e) => {
+    const btn = e.target.closest(".source-tab");
+    if (!btn) return;
+    state.sourceMode = btn.dataset.source;
+    els.sourceModeTabs.querySelectorAll(".source-tab").forEach((b) => b.classList.toggle("active", b === btn));
+    els.youtubeSourceRow.classList.toggle("hidden", state.sourceMode !== "youtube");
+    els.localSourceRow.classList.toggle("hidden", state.sourceMode !== "local");
+    els.analyzeBtn.querySelector(".btn-label").textContent =
+      state.sourceMode === "local" ? "Загрузить и открыть" : "Анализировать видео";
+  });
+
+  els.pickLocalFileBtn.addEventListener("click", () => els.localFileInput.click());
+  els.localFileInput.addEventListener("change", () => {
+    const f = els.localFileInput.files?.[0] || null;
+    state.localFile = f;
+    els.localFileName.textContent = f ? `${f.name} (${(f.size / (1024 * 1024)).toFixed(1)} МБ)` : "Файл не выбран";
+  });
+
+  els.nichePreset.addEventListener("change", () => {
+    els.customPromptRow.classList.toggle("hidden", els.nichePreset.value !== "custom");
+  });
+
   els.analyzeForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const url = els.youtubeUrl.value.trim();
-    if (!url) return;
-
     showError(els.analyzeError, "");
     els.analyzeNotice.classList.add("hidden");
+
+    if (state.sourceMode === "local") {
+      if (!state.localFile) {
+        showError(els.analyzeError, "Выберите видеофайл с диска.");
+        return;
+      }
+      els.analyzeBtn.disabled = true;
+      els.analyzeSpinner.classList.remove("hidden");
+      els.analyzeBtn.querySelector(".btn-label").textContent = "Загружаем...";
+      try {
+        const fd = new FormData();
+        fd.append("file", state.localFile);
+        fd.append("target_duration", String(parseInt(els.targetDuration.value, 10) || 55));
+        fd.append("shorts_count", String(parseInt(els.shortsCount.value, 10) || 1));
+        fd.append("mode", els.analysisMode.value);
+        fd.append("niche_preset", els.nichePreset.value || "general");
+        if (els.customPromptInput.value.trim()) fd.append("custom_prompt", els.customPromptInput.value.trim());
+        if (getSavedKey()) fd.append("gemini_api_key", getSavedKey());
+        fd.append("gemini_model", getSavedModel());
+
+        const resp = await fetch("/api/upload", { method: "POST", body: fd });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || "Не удалось загрузить видеофайл.");
+        populateWorkspace(data);
+      } catch (err) {
+        showError(els.analyzeError, err.message || "Ошибка загрузки файла.");
+      } finally {
+        els.analyzeBtn.disabled = false;
+        els.analyzeSpinner.classList.add("hidden");
+        els.analyzeBtn.querySelector(".btn-label").textContent = "Загрузить и открыть";
+      }
+      return;
+    }
+
+    const url = els.youtubeUrl.value.trim();
+    if (!url) {
+      showError(els.analyzeError, "Введите ссылку на видео с YouTube.");
+      return;
+    }
+
     els.analyzeBtn.disabled = true;
     els.analyzeSpinner.classList.remove("hidden");
     els.analyzeBtn.querySelector(".btn-label").textContent = "Анализируем...";
@@ -1269,9 +1589,13 @@
           url,
           target_duration: parseInt(els.targetDuration.value, 10) || 55,
           shorts_count: parseInt(els.shortsCount.value, 10) || 1,
+          niche_preset: els.nichePreset.value || "general",
+          custom_prompt: els.customPromptInput.value.trim() || null,
           mode: els.analysisMode.value,
           gemini_api_key: getSavedKey() || null,
           gemini_model: getSavedModel(),
+          cookies_browser: getSavedCookiesBrowser() || null,
+          proxy_url: getSavedProxy() || null,
         }),
       });
       const data = await resp.json();
@@ -1428,6 +1752,115 @@
     state.audioCrossfade = els.audioCrossfadeCheck.checked;
   });
 
+  els.gpuAutoCheck.addEventListener("change", () => {
+    state.encoderMode = els.gpuAutoCheck.checked ? "auto" : "cpu";
+  });
+
+  // ===== Music & Watermark Assets =====
+  function populateAssetSelects(musicFiles = [], wmFiles = []) {
+    const prevM = els.musicFileSelect.value || state.musicFile;
+    els.musicFileSelect.innerHTML = '<option value="">Без фоновой музыки</option>';
+    musicFiles.forEach((f) => {
+      const opt = document.createElement("option");
+      opt.value = f;
+      opt.textContent = f;
+      els.musicFileSelect.appendChild(opt);
+    });
+    if (musicFiles.includes(prevM)) els.musicFileSelect.value = prevM;
+
+    const prevW = els.watermarkFileSelect.value || state.watermarkFile;
+    els.watermarkFileSelect.innerHTML = '<option value="">Без логотипа</option>';
+    wmFiles.forEach((f) => {
+      const opt = document.createElement("option");
+      opt.value = f;
+      opt.textContent = f;
+      els.watermarkFileSelect.appendChild(opt);
+    });
+    if (wmFiles.includes(prevW)) els.watermarkFileSelect.value = prevW;
+  }
+
+  els.uploadMusicBtn.addEventListener("click", () => els.musicUploadInput.click());
+  els.musicUploadInput.addEventListener("change", async () => {
+    const file = els.musicUploadInput.files?.[0];
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    try {
+      const resp = await fetch("/api/assets/music", { method: "POST", body: fd });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || "Ошибка загрузки музыки.");
+      populateAssetSelects(data.music || [], [...els.watermarkFileSelect.options].map((o) => o.value).filter(Boolean));
+      els.musicFileSelect.value = data.filename;
+      state.musicFile = data.filename;
+      els.musicControlsRow.classList.remove("hidden");
+    } catch (err) {
+      showError(els.renderError, err.message);
+    } finally {
+      els.musicUploadInput.value = "";
+    }
+  });
+
+  els.musicFileSelect.addEventListener("change", () => {
+    state.musicFile = els.musicFileSelect.value;
+    els.musicControlsRow.classList.toggle("hidden", !state.musicFile);
+  });
+
+  els.musicVolumeSlider.addEventListener("input", () => {
+    state.musicVolumeDb = parseFloat(els.musicVolumeSlider.value) || -22;
+    els.musicVolReadout.textContent = `${state.musicVolumeDb} дБ`;
+  });
+
+  els.musicDuckingCheck.addEventListener("change", () => {
+    state.musicDucking = els.musicDuckingCheck.checked;
+  });
+
+  els.loudnormCheck.addEventListener("change", () => {
+    state.loudnorm = els.loudnormCheck.checked;
+  });
+
+  els.uploadWatermarkBtn.addEventListener("click", () => els.watermarkUploadInput.click());
+  els.watermarkUploadInput.addEventListener("change", async () => {
+    const file = els.watermarkUploadInput.files?.[0];
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    try {
+      const resp = await fetch("/api/assets/watermark", { method: "POST", body: fd });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || "Ошибка загрузки логотипа.");
+      populateAssetSelects([...els.musicFileSelect.options].map((o) => o.value).filter(Boolean), data.watermarks || []);
+      els.watermarkFileSelect.value = data.filename;
+      state.watermarkFile = data.filename;
+      els.watermarkControlsRow.classList.remove("hidden");
+      updateLivePreview();
+    } catch (err) {
+      showError(els.renderError, err.message);
+    } finally {
+      els.watermarkUploadInput.value = "";
+    }
+  });
+
+  els.watermarkFileSelect.addEventListener("change", () => {
+    state.watermarkFile = els.watermarkFileSelect.value;
+    els.watermarkControlsRow.classList.toggle("hidden", !state.watermarkFile);
+    updateLivePreview();
+  });
+
+  els.watermarkPosGroup.addEventListener("click", (e) => {
+    const btn = e.target.closest(".chip-btn");
+    if (!btn) return;
+    state.watermarkPosition = btn.dataset.pos || "top_right";
+    els.watermarkPosGroup.querySelectorAll(".chip-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    updateLivePreview();
+  });
+
+  els.wmOpacitySlider.addEventListener("input", () => {
+    const pct = parseInt(els.wmOpacitySlider.value, 10) || 75;
+    state.watermarkOpacity = pct / 100;
+    els.wmOpacityReadout.textContent = `${pct}%`;
+    updateLivePreview();
+  });
+
   function syncUniqUI() {
     const u = state.uniq;
     els.uniqPresetGroup.querySelectorAll(".chip-btn").forEach((b) => {
@@ -1440,6 +1873,7 @@
 
     els.uniqColor.checked = u.color_grade;
     els.uniqZoom.checked = u.zoom_crop;
+    els.uniqKenBurns.checked = Boolean(u.ken_burns);
     els.uniqFlip.checked = u.mirror_flip;
     els.uniqPitch.checked = u.audio_pitch;
     els.uniqProgress.checked = u.progress_bar;
@@ -1470,6 +1904,7 @@
   [
     [els.uniqColor, "color_grade"],
     [els.uniqZoom, "zoom_crop"],
+    [els.uniqKenBurns, "ken_burns"],
     [els.uniqFlip, "mirror_flip"],
     [els.uniqPitch, "audio_pitch"],
     [els.uniqProgress, "progress_bar"],
@@ -1520,6 +1955,7 @@
           url: state.analysis.video.url,
           video_id: state.analysis.video.video_id,
           video_title: state.analysis.video.title,
+          source_type: state.analysis.video.source_type || "youtube",
           video_duration: state.analysis.video.duration,
           short_title: els.shortTitleInput.value.trim() || state.analysis.short_title,
           clips: selected,
@@ -1536,7 +1972,20 @@
           silence_threshold_db: state.silenceThresholdDb,
           min_silence_sec: state.minSilenceSec,
           audio_crossfade: state.audioCrossfade,
+          loudnorm: state.loudnorm,
+          music_file: state.musicFile || null,
+          music_volume_db: state.musicVolumeDb,
+          music_ducking: state.musicDucking,
+          watermark_file: state.watermarkFile || null,
+          watermark_position: state.watermarkPosition,
+          watermark_opacity: state.watermarkOpacity,
+          encoder_mode: state.encoderMode,
           partial_download: state.partialDownload,
+          cookies_browser: getSavedCookiesBrowser() || null,
+          proxy_url: getSavedProxy() || null,
+          description: els.publishDescInput.value.trim(),
+          hashtags: els.publishTagsInput.value.split(/\s+/).filter(Boolean),
+          pinned_comment: els.publishPinnedInput.value.trim(),
           uniqualization: state.uniq,
           transcript: state.analysis.transcript || [],
         }),
@@ -1600,6 +2049,9 @@
       .map((pack, idx) => ({
         pack_id: pack.pack_id,
         short_title: pack.short_title || `Шорт #${idx + 1}`,
+        description: pack.description || "",
+        hashtags: pack.hashtags || [],
+        pinned_comment: pack.pinned_comment || "",
         clips: (pack.clips || [])
           .filter((c) => c.enabled !== false && c.end > c.start + 0.3)
           .map((c) => ({ start: c.start, end: c.end, title: c.title })),
@@ -1610,6 +2062,7 @@
 
     showError(els.renderError, "");
     els.batchQueueBox.classList.remove("hidden");
+    els.downloadBatchZipBtn.classList.add("hidden");
     els.batchRenderBtn.disabled = true;
     els.renderBatchPanelBtn.disabled = true;
 
@@ -1621,6 +2074,7 @@
           url: state.analysis.video.url,
           video_id: state.analysis.video.video_id,
           video_title: state.analysis.video.title,
+          source_type: state.analysis.video.source_type || "youtube",
           video_duration: state.analysis.video.duration,
           items,
           aspect_ratio: state.aspectRatio,
@@ -1636,7 +2090,17 @@
           silence_threshold_db: state.silenceThresholdDb,
           min_silence_sec: state.minSilenceSec,
           audio_crossfade: state.audioCrossfade,
+          loudnorm: state.loudnorm,
+          music_file: state.musicFile || null,
+          music_volume_db: state.musicVolumeDb,
+          music_ducking: state.musicDucking,
+          watermark_file: state.watermarkFile || null,
+          watermark_position: state.watermarkPosition,
+          watermark_opacity: state.watermarkOpacity,
+          encoder_mode: state.encoderMode,
           partial_download: state.partialDownload,
+          cookies_browser: getSavedCookiesBrowser() || null,
+          proxy_url: getSavedProxy() || null,
           uniqualization: state.uniq,
           transcript: state.analysis.transcript || [],
         }),
@@ -1716,6 +2180,8 @@
       }
 
       renderBatchQueue();
+      const doneCount = state.batchJobs.filter((j) => j.status === "done").length;
+      els.downloadBatchZipBtn.classList.toggle("hidden", doneCount === 0);
       const stillRunning = state.batchJobs.some((j) => j.status !== "done" && j.status !== "error");
       if (!stillRunning || pending === 0) {
         clearInterval(state.batchPollTimer);
@@ -1762,13 +2228,46 @@
   els.batchRenderBtn.addEventListener("click", startBatchRender);
   els.renderBatchPanelBtn.addEventListener("click", startBatchRender);
 
+  async function downloadJobsZip(jobIds, archiveName = "clippulse_shorts") {
+    if (!jobIds.length) return;
+    try {
+      const resp = await fetch("/api/export/zip", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ job_ids: jobIds, archive_name: archiveName }),
+      });
+      if (!resp.ok) throw new Error("Не удалось собрать ZIP архив.");
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${archiveName}.zip`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      showError(els.renderError, err.message);
+    }
+  }
+
+  els.downloadBatchZipBtn.addEventListener("click", () => {
+    const doneIds = state.batchJobs.filter((j) => j.status === "done").map((j) => j.job_id);
+    downloadJobsZip(doneIds, state.analysis?.video?.title?.slice(0, 35) || "clippulse_batch");
+  });
+
+  els.exportHistoryZipBtn.addEventListener("click", () => {
+    const ids = state.historyItems.map((it) => it.job_id);
+    downloadJobsZip(ids, "clippulse_all_shorts");
+  });
+
   // ===== History =====
   async function loadHistory() {
     try {
       const resp = await fetch("/api/history");
       if (!resp.ok) return;
       const items = await resp.json();
+      state.historyItems = items;
       els.historyCount.textContent = `${items.length} ролик(ов)`;
+      els.exportHistoryZipBtn.classList.toggle("hidden", items.length === 0);
       els.historyEmpty.classList.toggle("hidden", items.length > 0);
       els.historyGrid.innerHTML = "";
 
@@ -1827,11 +2326,19 @@
   }
 
   // ===== Settings Modal =====
+  function syncCookiesFileUI() {
+    els.cookiesFileStatus.textContent = state.hasCookiesFile ? "cookies.txt загружен ✓" : "cookies.txt не загружен";
+    els.deleteCookiesBtn.classList.toggle("hidden", !state.hasCookiesFile);
+  }
+
   function openSettings() {
     els.geminiKeyInput.value = getSavedKey();
     els.geminiModelSelect.value = getSavedModel();
+    els.cookiesBrowserSelect.value = getSavedCookiesBrowser();
+    els.proxyUrlInput.value = getSavedProxy();
     els.geminiKeyInput.type = "password";
     els.toggleKeyVisibility.textContent = "Показать";
+    syncCookiesFileUI();
     refreshCacheStats();
     els.settingsModal.classList.remove("hidden");
   }
@@ -1859,11 +2366,38 @@
     closeSettings();
   });
 
+  els.uploadCookiesBtn.addEventListener("click", () => els.cookiesFileInput.click());
+  els.cookiesFileInput.addEventListener("change", async () => {
+    const f = els.cookiesFileInput.files?.[0];
+    if (!f) return;
+    const fd = new FormData();
+    fd.append("file", f);
+    try {
+      const resp = await fetch("/api/settings/cookies", { method: "POST", body: fd });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || "Ошибка загрузки cookies.txt");
+      state.hasCookiesFile = Boolean(data.has_cookies_file);
+      syncCookiesFileUI();
+    } catch (err) {
+      els.cookiesFileStatus.textContent = err.message;
+    } finally {
+      els.cookiesFileInput.value = "";
+    }
+  });
+
+  els.deleteCookiesBtn.addEventListener("click", async () => {
+    await fetch("/api/settings/cookies", { method: "DELETE" });
+    state.hasCookiesFile = false;
+    syncCookiesFileUI();
+  });
+
   els.saveSettingsBtn.addEventListener("click", () => {
     const key = els.geminiKeyInput.value.trim();
     if (key) localStorage.setItem(STORAGE_KEY, key);
     else localStorage.removeItem(STORAGE_KEY);
     localStorage.setItem(STORAGE_MODEL, els.geminiModelSelect.value || DEFAULT_MODEL);
+    localStorage.setItem(STORAGE_COOKIES_BROWSER, els.cookiesBrowserSelect.value || "");
+    localStorage.setItem(STORAGE_PROXY, els.proxyUrlInput.value.trim());
     refreshAiStatusPill();
     closeSettings();
   });
@@ -1877,9 +2411,15 @@
         const data = await resp.json();
         state.hasEnvGeminiKey = Boolean(data.has_env_gemini_key);
         state.whisperAvailable = Boolean(data.whisper_available);
+        state.hasCookiesFile = Boolean(data.has_cookies_file);
+        state.detectedEncoder = data.detected_encoder || "libx264";
+        const isGpu = state.detectedEncoder !== "libx264";
+        els.gpuBadge.textContent = isGpu ? `⚡ GPU: ${state.detectedEncoder}` : "CPU: libx264";
+        els.gpuCheckLabel.textContent = isGpu ? `GPU-ускорение (${state.detectedEncoder})` : "Кодировщик: CPU (libx264)";
         if (data.cache) {
           els.cacheStatusText.textContent = `Кэш: ${data.cache.total_mb} МБ`;
         }
+        populateAssetSelects(data.music_files || [], data.watermark_files || []);
         refreshAiStatusPill();
       }
     } catch (_) {}

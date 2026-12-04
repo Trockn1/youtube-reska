@@ -10,6 +10,7 @@ import httpx
 
 from .models import (
     DEFAULT_GEMINI_MODEL,
+    NICHE_PRESETS,
     ChapterInfo,
     ClipSegment,
     HeatmapPoint,
@@ -221,6 +222,39 @@ def _extract_interaction_text(body: dict) -> str:
     return ""
 
 
+def _build_local_publishing_pack(
+    short_title: str,
+    video: VideoMeta,
+    clips: list[ClipSegment],
+    niche_preset: str = "general",
+) -> tuple[str, list[str], str]:
+    excerpt_hint = next((c.excerpt for c in clips if c.excerpt), "")
+    desc = f"{short_title}\n\n{excerpt_hint[:160]}" if excerpt_hint else f"{short_title} — лучшие моменты из «{video.title}»."
+
+    niche_tags = {
+        "podcast": ["#подкаст", "#интервью", "#инсайты"],
+        "humor": ["#юмор", "#смешное", "#приколы"],
+        "education": ["#обучение", "#лайфхаки", "#факты"],
+        "business": ["#бизнес", "#мотивация", "#деньги"],
+        "general": ["#хайлайты", "#интересное", "#видео"],
+        "custom": ["#хайлайты", "#контент"],
+    }
+    tags = ["#shorts", "#reels", "#tiktok"] + niche_tags.get(niche_preset, niche_tags["general"])
+    # Extract 1-2 meaningful keywords from video title
+    words = re.findall(r"[а-яА-ЯёЁa-zA-Z0-9]{4,}", video.title.lower())
+    stop = {"видео", "youtube", "shorts", "очень", "просто", "этого", "через", "почему", "about", "with", "that", "this"}
+    for w in words:
+        if w not in stop:
+            tag = f"#{w}"
+            if tag not in tags:
+                tags.append(tag)
+            if len(tags) >= 7:
+                break
+
+    pinned = "А что вы думаете об этом моменте? Напишите в комментариях 👇"
+    return desc.strip(), tags[:7], pinned
+
+
 def _build_gemini_response_schema() -> dict:
     return {
         "type": "object",
@@ -233,6 +267,9 @@ def _build_gemini_response_schema() -> dict:
                     "properties": {
                         "short_title": {"type": "string"},
                         "summary": {"type": "string"},
+                        "description": {"type": "string"},
+                        "hashtags": {"type": "array", "items": {"type": "string"}},
+                        "pinned_comment": {"type": "string"},
                         "score": {"type": "integer"},
                         "clips": {
                             "type": "array",
@@ -249,7 +286,7 @@ def _build_gemini_response_schema() -> dict:
                             },
                         },
                     },
-                    "required": ["short_title", "summary", "score", "clips"],
+                    "required": ["short_title", "summary", "description", "hashtags", "pinned_comment", "score", "clips"],
                 },
             },
         },
@@ -266,6 +303,8 @@ async def analyze_with_gemini(
     api_key: str,
     model: str = DEFAULT_GEMINI_MODEL,
     shorts_count: int = 1,
+    niche_preset: str = "general",
+    custom_prompt: Optional[str] = None,
 ) -> tuple[str, str, list[ClipSegment], list[ShortPack]]:
     max_total = min(60, max(15, target_duration))
     requested_packs = max(1, min(5, int(shorts_count or 1)))
@@ -301,8 +340,14 @@ async def analyze_with_gemini(
     heatmap_line = f"- Пики интереса зрителей (Most Replayed): {heatmap_summary}" if heatmap_summary else ""
     chapters_line = f"- Главы видео:\n{chapters_summary}" if chapters_summary else ""
 
-    prompt = f"""Ты опытный режиссёр монтажа YouTube Shorts / Reels / TikTok.
-Проанализируй это YouTube-видео. {pack_instruction}
+    preset_info = NICHE_PRESETS.get(niche_preset, NICHE_PRESETS["general"])
+    niche_guidance = (custom_prompt or "").strip() if niche_preset == "custom" else preset_info.get("instruction", "")
+    if custom_prompt and custom_prompt.strip() and niche_preset != "custom":
+        niche_guidance = f"{niche_guidance} Дополнительно: {custom_prompt.strip()}"
+    style_line = f"\nСтиль / фокус канала: {niche_guidance}" if niche_guidance else ""
+
+    prompt = f"""Ты опытный режиссёр монтажа и SMM-продюсер YouTube Shorts / Reels / TikTok.
+Проанализируй это видео. {pack_instruction}{style_line}
 
 Метаданные видео:
 - Название: {video.title}
@@ -320,8 +365,8 @@ async def analyze_with_gemini(
 3. Избегай рекламы, спонсорских вставок, «подписывайтесь на канал» и пустых пауз.
 4. Суммарная длительность фрагментов внутри одного ролика: от {max(12, max_total - 15)} до {max_total} секунд (если видео само короче {max_total} сек, верни 1 ролик с 1 фрагментом).
 5. Таймкоды start и end указывай в секундах (числа), строго в пределах от 0 до {video.duration:.1f}.
-6. Все названия, заголовки и пояснения пиши на русском языке (коротко и понятно, short_title до 60 символов).
-7. Верни строго валидный JSON по заданной схеме."""
+6. Для каждого ролика напиши цепляющий short_title (до 60 символов), короткое описание (description), 4–7 релевантных хэштегов (hashtags, начиная с #) и вовлекающий закреплённый комментарий-вопрос (pinned_comment).
+7. Все тексты пиши на русском языке и верни строго валидный JSON по заданной схеме."""
 
     models_to_try = [model]
     for fallback in (DEFAULT_GEMINI_MODEL, "gemini-3.5-flash-lite"):
@@ -413,13 +458,24 @@ async def analyze_with_gemini(
             continue
 
         avg_score = int(round(sum(c.score for c in sanitized) / len(sanitized)))
+        p_title = str(sh.get("short_title") or f"{video.title[:48]} #{idx + 1}").strip()[:72]
+        fb_desc, fb_tags, fb_pin = _build_local_publishing_pack(p_title, video, sanitized, niche_preset=niche_preset)
+        raw_tags = sh.get("hashtags")
+        tags = (
+            [t if str(t).startswith("#") else f"#{t}" for t in raw_tags if str(t).strip()][:8]
+            if isinstance(raw_tags, list) and raw_tags
+            else fb_tags
+        )
         packs.append(
             ShortPack(
                 pack_id=f"pack_{uuid.uuid4().hex[:6]}",
-                short_title=str(sh.get("short_title") or f"{video.title[:48]} #{idx + 1}").strip()[:72],
+                short_title=p_title,
                 summary=str(sh.get("summary") or f"Подборка #{idx + 1} лучших моментов.").strip(),
                 score=max(1, min(100, int(sh.get("score", avg_score)))),
                 clips=sanitized,
+                description=str(sh.get("description") or fb_desc).strip(),
+                hashtags=tags,
+                pinned_comment=str(sh.get("pinned_comment") or fb_pin).strip(),
             )
         )
 
@@ -566,6 +622,7 @@ def analyze_locally(
     chapters: list[ChapterInfo],
     target_duration: int,
     shorts_count: int = 1,
+    niche_preset: str = "general",
 ) -> tuple[str, str, list[ClipSegment], list[ShortPack]]:
     """Heuristic local highlight detector supporting 1..5 non-overlapping Shorts packs."""
     duration = video.duration
@@ -584,12 +641,16 @@ def analyze_locally(
         )
         short_title = video.title[:60]
         summary = f"Видео «{video.title}» уже короче {int(max_total)} сек — подготовлено к формату Shorts/Reels."
+        desc, tags, pin = _build_local_publishing_pack(short_title, video, [clip], niche_preset=niche_preset)
         pack = ShortPack(
             pack_id=f"pack_{uuid.uuid4().hex[:6]}",
             short_title=short_title,
             summary=summary,
             score=95,
             clips=[clip],
+            description=desc,
+            hashtags=tags,
+            pinned_comment=pin,
         )
         return short_title, summary, [clip], [pack]
 
@@ -671,6 +732,7 @@ def analyze_locally(
             lead = picked[0].title if picked and picked[0].title else f"Шорт #{pack_idx + 1}"
             p_title = f"{lead[:50]}" if len(lead) >= 12 else f"{video.title[:46]} — Ч.{pack_idx + 1}"
 
+        desc, tags, pin = _build_local_publishing_pack(p_title, video, picked, niche_preset=niche_preset)
         packs.append(
             ShortPack(
                 pack_id=f"pack_{uuid.uuid4().hex[:6]}",
@@ -678,6 +740,9 @@ def analyze_locally(
                 summary=f"Шорт #{pack_idx + 1}: {len(picked)} фрагм. ({pack_dur:.0f} сек) • оценка {pack_score}/100.",
                 score=pack_score,
                 clips=picked,
+                description=desc,
+                hashtags=tags,
+                pinned_comment=pin,
             )
         )
 
@@ -727,6 +792,8 @@ async def analyze_video(
     target_duration: int = 55,
     mode: str = "auto",
     shorts_count: int = 1,
+    niche_preset: str = "general",
+    custom_prompt: Optional[str] = None,
     gemini_api_key: Optional[str] = None,
     gemini_model: str = DEFAULT_GEMINI_MODEL,
 ) -> tuple[str, Optional[str], str, str, list[ClipSegment], list[ShortPack]]:
@@ -747,6 +814,8 @@ async def analyze_video(
                 api_key=effective_key,
                 model=resolved_model,
                 shorts_count=shorts_count,
+                niche_preset=niche_preset,
+                custom_prompt=custom_prompt,
             )
             return "ai", model_notice, short_title, summary, clips, packs
         except Exception as exc:
@@ -757,6 +826,7 @@ async def analyze_video(
                 chapters=chapters,
                 target_duration=target_duration,
                 shorts_count=shorts_count,
+                niche_preset=niche_preset,
             )
             prefix = "ИИ-анализ не сработал" if mode == "ai" else "Переключение на локальный анализ"
             return (
@@ -779,5 +849,6 @@ async def analyze_video(
         chapters=chapters,
         target_duration=target_duration,
         shorts_count=shorts_count,
+        niche_preset=niche_preset,
     )
     return "local", notice, short_title, summary, clips, packs

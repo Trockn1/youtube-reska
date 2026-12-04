@@ -2140,3 +2140,206 @@ body {
 .live-preview-canvas.ratio-169-box .live-shorts-ui {
   display: none;
 }
+
+
+/* === ClipPulse 2.2: Local Upload, Drag Timeline, Music/Watermark, Publish === */
+.gpu-pill {
+  font-size: 0.78rem;
+  color: #86efac;
+  cursor: default;
+}
+
+.source-mode-tabs {
+  display: inline-flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.source-tab {
+  padding: 7px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: #0e121b;
+  color: var(--text-muted);
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.source-tab.active {
+  color: #fff;
+  border-color: var(--accent);
+  background: rgba(255, 59, 92, 0.16);
+}
+
+.local-upload-box {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 16px;
+  border-radius: 13px;
+  border: 1px dashed var(--border-strong);
+  background: #0d1018;
+}
+
+.custom-prompt-row input {
+  width: 100%;
+  height: 40px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: #0d1018;
+  color: var(--text);
+  font-size: 0.88rem;
+  outline: none;
+}
+
+.custom-prompt-row input:focus {
+  border-color: var(--accent-2);
+}
+
+#localPreviewVideo {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+/* Draggable Timeline Handles */
+.timeline-clip {
+  touch-action: none;
+  user-select: none;
+}
+
+.timeline-clip.dragging {
+  filter: brightness(1.25);
+  z-index: 6;
+}
+
+.tl-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 9px;
+  cursor: ew-resize;
+  z-index: 3;
+}
+
+.tl-handle.left {
+  left: -2px;
+  border-left: 3px solid rgba(255, 255, 255, 0.85);
+  border-radius: 5px 0 0 5px;
+}
+
+.tl-handle.right {
+  right: -2px;
+  border-right: 3px solid rgba(255, 255, 255, 0.85);
+  border-radius: 0 5px 5px 0;
+}
+
+/* Publishing Pack Tab */
+.publish-box {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.publish-box textarea {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: #0d1018;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.88rem;
+  resize: vertical;
+  outline: none;
+}
+
+.publish-box textarea:focus {
+  border-color: var(--accent-2);
+}
+
+.publish-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+/* Music & Watermark Panels */
+.sub-panel-flat {
+  margin-top: 0;
+}
+
+.asset-select-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.asset-select-row .compact-select {
+  margin-top: 0;
+  flex: 1;
+}
+
+.music-controls,
+.watermark-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.slider-row input[type="range"] {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+/* Live Watermark Preview */
+.live-watermark-img {
+  position: absolute;
+  width: 20%;
+  height: auto;
+  z-index: 4;
+  pointer-events: none;
+}
+
+.live-watermark-img.wm-top_left { top: 10px; left: 8px; }
+.live-watermark-img.wm-top_right { top: 10px; right: 8px; }
+.live-watermark-img.wm-bottom_left { bottom: 16%; left: 8px; }
+.live-watermark-img.wm-bottom_right { bottom: 16%; right: 8px; }
+
+.section-head-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.cookies-file-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.cookies-file-row .field-hint {
+  margin-top: 0;
+}
+
+.modal-card {
+  max-height: 90vh;
+  overflow-y: auto;
+}
