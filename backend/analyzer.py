@@ -9,9 +9,11 @@ from typing import Optional
 import httpx
 
 from .models import (
+    DEFAULT_GEMINI_MODEL,
     ChapterInfo,
     ClipSegment,
     HeatmapPoint,
+    ShortPack,
     TranscriptCue,
     VideoMeta,
 )
@@ -42,6 +44,21 @@ PENALTY_PHRASES = (
     "link in the description", "promo code", "patreon", "merch", "thanks for watching",
     "see you in the next", "увидимся в следующем",
 )
+
+LEGACY_MODEL_PREFIXES = ("gemini-2.5", "gemini-2.0", "gemini-1.5", "gemini-1.0")
+
+
+def normalize_gemini_model(model: Optional[str]) -> tuple[str, Optional[str]]:
+    raw = (model or "").strip()
+    if not raw:
+        return DEFAULT_GEMINI_MODEL, None
+    lower = raw.lower()
+    if any(lower.startswith(prefix) for prefix in LEGACY_MODEL_PREFIXES):
+        return (
+            DEFAULT_GEMINI_MODEL,
+            f"Устаревшая модель «{raw}» автоматически заменена на {DEFAULT_GEMINI_MODEL}.",
+        )
+    return raw, None
 
 
 def _format_ts(sec: float) -> str:
@@ -85,9 +102,9 @@ def _sanitize_and_trim_clips(
     """Clamp timestamps, remove invalid/overlapping ranges, and cap total duration <= max_total."""
     valid: list[ClipSegment] = []
     for clip in raw_clips:
-        s = max(0.0, min(duration - 1.0, float(clip.start)))
+        s = max(0.0, min(max(0.0, duration - 1.0), float(clip.start)))
         e = max(s + 2.0, min(duration, float(clip.end)))
-        if e - s < 2.5:
+        if e - s < 2.0:
             continue
         clip.start = round(s, 2)
         clip.end = round(e, 2)
@@ -95,25 +112,21 @@ def _sanitize_and_trim_clips(
             clip.excerpt = _excerpt_for_range(transcript, clip.start, clip.end)
         valid.append(clip)
 
-    # Sort chronologically and merge/skip heavy overlaps
     valid.sort(key=lambda c: c.start)
     deduped: list[ClipSegment] = []
     for clip in valid:
         if deduped and clip.start < deduped[-1].end - 1.0:
-            # Keep higher-scoring clip if overlapping
             if clip.score > deduped[-1].score:
                 deduped[-1] = clip
             continue
         if deduped and clip.start < deduped[-1].end:
             clip.start = round(deduped[-1].end, 2)
-            if clip.end - clip.start < 2.5:
+            if clip.end - clip.start < 2.0:
                 continue
         deduped.append(clip)
 
-    # Enforce hard cap <= max_total (<= 60s)
     total = sum(c.end - c.start for c in deduped)
     if total > max_total and deduped:
-        # First drop lowest-scored clips if we have > 1 clip and total far exceeds max_total
         by_score = sorted(range(len(deduped)), key=lambda idx: deduped[idx].score)
         keep_mask = [True] * len(deduped)
         for idx in by_score:
@@ -123,7 +136,6 @@ def _sanitize_and_trim_clips(
                 keep_mask[idx] = False
         deduped = [deduped[i] for i in range(len(deduped)) if keep_mask[i]]
 
-        # Trim proportionally or from the tail if still > max_total
         total = sum(c.end - c.start for c in deduped)
         if total > max_total:
             overflow = total - max_total
@@ -134,14 +146,14 @@ def _sanitize_and_trim_clips(
                 cut = min(reducible, overflow)
                 clip.end = round(clip.end - cut, 2)
                 overflow -= cut
-            # Final hard clamp if single clip still > max_total
             if sum(c.end - c.start for c in deduped) > max_total and deduped:
-                deduped[-1].end = round(deduped[-1].start + max(3.0, max_total - sum(c.end - c.start for c in deduped[:-1])), 2)
+                others = sum(c.end - c.start for c in deduped[:-1])
+                deduped[-1].end = round(deduped[-1].start + max(3.0, max_total - others), 2)
 
     return deduped
 
 
-def _build_compact_transcript(transcript: list[TranscriptCue], max_chars: int = 24000) -> str:
+def _build_compact_transcript(transcript: list[TranscriptCue], max_chars: int = 28000) -> str:
     """Group cues into ~6-second lines with timestamps so Gemini gets rich context cheaply."""
     if not transcript:
         return ""
@@ -166,10 +178,83 @@ def _build_compact_transcript(transcript: list[TranscriptCue], max_chars: int = 
     if len(full) <= max_chars:
         return full
 
-    # Uniformly sample lines across the whole video so long videos stay within budget
     step = max(2, len(lines) // (max_chars // 90))
     sampled = lines[::step]
     return "\n".join(sampled)[:max_chars]
+
+
+def _extract_interaction_text(body: dict) -> str:
+    """Extract final text output from Gemini Interactions API response (steps or outputs)."""
+    steps = body.get("steps")
+    if isinstance(steps, list):
+        collected: list[str] = []
+        for step in reversed(steps):
+            if not isinstance(step, dict):
+                continue
+            if step.get("type") == "model_output":
+                parts = step.get("content") or []
+                step_texts = [
+                    str(p.get("text", ""))
+                    for p in parts
+                    if isinstance(p, dict) and p.get("type") == "text" and p.get("text")
+                ]
+                if step_texts:
+                    collected.append("".join(step_texts))
+            elif collected:
+                break
+        if collected:
+            return "".join(reversed(collected))
+
+    outputs = body.get("outputs")
+    if isinstance(outputs, list):
+        texts = [
+            str(o.get("text", ""))
+            for o in outputs
+            if isinstance(o, dict) and o.get("type") == "text" and o.get("text")
+        ]
+        if texts:
+            return "".join(texts)
+
+    # Fallback if wrapped differently
+    if isinstance(body.get("output_text"), str):
+        return body["output_text"]
+    return ""
+
+
+def _build_gemini_response_schema() -> dict:
+    return {
+        "type": "object",
+        "properties": {
+            "overall_summary": {"type": "string"},
+            "shorts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "short_title": {"type": "string"},
+                        "summary": {"type": "string"},
+                        "score": {"type": "integer"},
+                        "clips": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "start": {"type": "number"},
+                                    "end": {"type": "number"},
+                                    "title": {"type": "string"},
+                                    "reason": {"type": "string"},
+                                    "score": {"type": "integer"},
+                                },
+                                "required": ["start", "end", "title", "reason", "score"],
+                            },
+                        },
+                    },
+                    "required": ["short_title", "summary", "score", "clips"],
+                },
+            },
+        },
+        "required": ["overall_summary", "shorts"],
+    }
 
 
 async def analyze_with_gemini(
@@ -179,14 +264,17 @@ async def analyze_with_gemini(
     chapters: list[ChapterInfo],
     target_duration: int,
     api_key: str,
-    model: str = "gemini-2.5-flash",
-) -> tuple[str, str, list[ClipSegment]]:
+    model: str = DEFAULT_GEMINI_MODEL,
+    shorts_count: int = 1,
+) -> tuple[str, str, list[ClipSegment], list[ShortPack]]:
     max_total = min(60, max(15, target_duration))
+    requested_packs = max(1, min(5, int(shorts_count or 1)))
+    if video.duration <= max_total * 1.2:
+        requested_packs = 1
 
-    # Build top heatmap peaks summary
     heatmap_summary = ""
     if heatmap:
-        top_pts = sorted(heatmap, key=lambda p: p.value, reverse=True)[:8]
+        top_pts = sorted(heatmap, key=lambda p: p.value, reverse=True)[:10]
         heatmap_summary = ", ".join(
             f"{p.start_time:.0f}-{p.end_time:.0f}s (interest {int(p.value * 100)}%)"
             for p in top_pts
@@ -200,160 +288,174 @@ async def analyze_with_gemini(
 
     compact_tx = _build_compact_transcript(transcript)
 
+    pack_instruction = (
+        f"Подбери ровно 1 самый сильный ролик Shorts (из 1–4 фрагментов) длительностью до {max_total} секунд."
+        if requested_packs == 1
+        else (
+            f"Подбери {requested_packs} РАЗНЫХ, НЕПЕРЕСЕКАЮЩИХСЯ по смыслу и таймкодам роликов Shorts "
+            f"(отсортируй от самого вирального к менее виральному). Каждый ролик состоит из 1–3 фрагментов "
+            f"суммарной длительностью до {max_total} секунд."
+        )
+    )
+
+    heatmap_line = f"- Пики интереса зрителей (Most Replayed): {heatmap_summary}" if heatmap_summary else ""
+    chapters_line = f"- Главы видео:\n{chapters_summary}" if chapters_summary else ""
+
     prompt = f"""Ты опытный режиссёр монтажа YouTube Shorts / Reels / TikTok.
-Проанализируй это YouTube-видео и выбери от 1 до 4 самых сильных, цепляющих фрагментов для нарезки в ролик длительностью до {max_total} секунд (строго не больше {max_total} секунд в сумме!).
+Проанализируй это YouTube-видео. {pack_instruction}
 
 Метаданные видео:
 - Название: {video.title}
 - Канал: {video.channel}
 - Общая длительность: {video.duration:.1f} секунд ({_format_ts(video.duration)})
-{f'- Пики интереса зрителей (Most Replayed): {heatmap_summary}' if heatmap_summary else ''}
-{f'- Главы видео:\n{chapters_summary}' if chapters_summary else ''}
+{heatmap_line}
+{chapters_line}
 
 Транскрипт с таймкодами (в секундах):
 {compact_tx if compact_tx else '(Субтитры отсутствуют — ориентируйся на название, главы и пики интереса.)'}
 
 Правила выбора:
-1. Первый фрагмент должен быть сильным хуком (интрига, вопрос, неожиданный факт или кульминация).
+1. Первый фрагмент каждого ролика должен быть сильным хуком (интрига, вопрос, неожиданный факт или кульминация).
 2. Выбирай завершённые мысли — не обрывай предложения на полуслове.
 3. Избегай рекламы, спонсорских вставок, «подписывайтесь на канал» и пустых пауз.
-4. Суммарная длительность всех фрагментов должна быть от {max(12, max_total - 15)} до {max_total} секунд (если видео само короче {max_total} сек, верни 1 фрагмент на всё лучшее видео).
+4. Суммарная длительность фрагментов внутри одного ролика: от {max(12, max_total - 15)} до {max_total} секунд (если видео само короче {max_total} сек, верни 1 ролик с 1 фрагментом).
 5. Таймкоды start и end указывай в секундах (числа), строго в пределах от 0 до {video.duration:.1f}.
-6. Все названия и пояснения пиши на русском языке (коротко и понятно).
-
-Верни строго JSON по схеме:
-{{
-  "short_title": "Короткий цепляющий заголовок для Shorts (до 60 символов)",
-  "overall_summary": "Краткая суть оригинального видео в 1-2 предложениях",
-  "clips": [
-    {{
-      "start": 12.5,
-      "end": 31.0,
-      "title": "Короткое название фрагмента",
-      "reason": "Почему этот момент цепляет зрителя",
-      "score": 94
-    }}
-  ]
-}}"""
+6. Все названия, заголовки и пояснения пиши на русском языке (коротко и понятно, short_title до 60 символов).
+7. Верни строго валидный JSON по заданной схеме."""
 
     models_to_try = [model]
-    for fallback in ("gemini-2.5-flash", "gemini-2.0-flash"):
+    for fallback in (DEFAULT_GEMINI_MODEL, "gemini-3.5-flash-lite"):
         if fallback not in models_to_try:
             models_to_try.append(fallback)
 
     last_error: Optional[Exception] = None
     data: Optional[dict] = None
+    schema = _build_gemini_response_schema()
 
-    async with httpx.AsyncClient(timeout=40.0) as client:
+    async with httpx.AsyncClient(timeout=55.0) as client:
         for mdl in models_to_try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent"
+            url = "https://generativelanguage.googleapis.com/v1/interactions"
             payload = {
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "temperature": 0.4,
-                    "responseMimeType": "application/json",
+                "model": mdl,
+                "input": prompt,
+                "store": False,
+                "generation_config": {"temperature": 0.4},
+                "response_format": {
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": schema,
                 },
             }
+            headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            }
             try:
-                resp = await client.post(url, params={"key": api_key}, json=payload)
+                resp = await client.post(url, headers=headers, json=payload)
                 if resp.status_code == 200:
                     body = resp.json()
-                    raw_text = (
-                        body.get("candidates", [{}])[0]
-                        .get("content", {})
-                        .get("parts", [{}])[0]
-                        .get("text", "")
-                    )
+                    raw_text = _extract_interaction_text(body)
                     if raw_text:
                         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip())
                         data = json.loads(cleaned)
                         break
+                    last_error = RuntimeError(f"Gemini API ({mdl}) вернул пустой ответ.")
                 else:
-                    err_msg = resp.text[:250]
+                    err_msg = resp.text[:260]
                     last_error = RuntimeError(f"Gemini API ({mdl}) вернул {resp.status_code}: {err_msg}")
                     if resp.status_code in (400, 401, 403):
-                        # Invalid key or permissions - don't retry other models
                         break
             except Exception as exc:
                 last_error = exc
 
-    if not data or not isinstance(data.get("clips"), list) or not data["clips"]:
-        raise RuntimeError(str(last_error or "Gemini не вернул список фрагментов."))
+    if not data:
+        raise RuntimeError(str(last_error or "Gemini не вернул корректный ответ."))
 
-    clips: list[ClipSegment] = []
-    for item in data["clips"]:
-        try:
-            clips.append(
-                ClipSegment(
-                    id=uuid.uuid4().hex[:8],
-                    start=float(item["start"]),
-                    end=float(item["end"]),
-                    title=str(item.get("title") or "Ключевой момент"),
-                    reason=str(item.get("reason") or "Выбрано ИИ как сильный фрагмент"),
-                    score=max(1, min(100, int(item.get("score", 85)))),
-                    excerpt=_excerpt_for_range(transcript, float(item["start"]), float(item["end"])),
+    raw_shorts = data.get("shorts")
+    if not isinstance(raw_shorts, list) or not raw_shorts:
+        # Backward safety if model returned flat clips
+        if isinstance(data.get("clips"), list) and data["clips"]:
+            raw_shorts = [
+                {
+                    "short_title": data.get("short_title") or video.title[:60],
+                    "summary": data.get("overall_summary") or "",
+                    "score": 90,
+                    "clips": data["clips"],
+                }
+            ]
+        else:
+            raise RuntimeError(str(last_error or "Gemini не вернул список шортсов."))
+
+    packs: list[ShortPack] = []
+    for idx, sh in enumerate(raw_shorts[:requested_packs]):
+        if not isinstance(sh, dict):
+            continue
+        raw_clips = sh.get("clips") or []
+        clips: list[ClipSegment] = []
+        for item in raw_clips:
+            try:
+                clips.append(
+                    ClipSegment(
+                        id=uuid.uuid4().hex[:8],
+                        start=float(item["start"]),
+                        end=float(item["end"]),
+                        title=str(item.get("title") or "Ключевой момент"),
+                        reason=str(item.get("reason") or "Выбрано ИИ как сильный фрагмент"),
+                        score=max(1, min(100, int(item.get("score", 85)))),
+                        excerpt=_excerpt_for_range(transcript, float(item["start"]), float(item["end"])),
+                    )
                 )
-            )
-        except Exception:
+            except Exception:
+                continue
+
+        sanitized = _sanitize_and_trim_clips(clips, video.duration, float(max_total), transcript)
+        if not sanitized:
             continue
 
-    clips = _sanitize_and_trim_clips(clips, video.duration, float(max_total), transcript)
-    if not clips:
+        avg_score = int(round(sum(c.score for c in sanitized) / len(sanitized)))
+        packs.append(
+            ShortPack(
+                pack_id=f"pack_{uuid.uuid4().hex[:6]}",
+                short_title=str(sh.get("short_title") or f"{video.title[:48]} #{idx + 1}").strip()[:72],
+                summary=str(sh.get("summary") or f"Подборка #{idx + 1} лучших моментов.").strip(),
+                score=max(1, min(100, int(sh.get("score", avg_score)))),
+                clips=sanitized,
+            )
+        )
+
+    if not packs:
         raise RuntimeError("Не удалось извлечь корректные таймкоды из ответа ИИ.")
 
-    short_title = str(data.get("short_title") or video.title[:60]).strip()
-    summary = str(data.get("overall_summary") or f"Автоматическая нарезка лучших моментов из «{video.title}».").strip()
-    return short_title, summary, clips
+    overall_summary = str(
+        data.get("overall_summary") or f"ИИ подготовил {len(packs)} вариант(ов) шортсов из «{video.title}»."
+    ).strip()
+    primary = packs[0]
+    return primary.short_title, overall_summary, primary.clips, packs
 
 
-def analyze_locally(
+def _score_local_candidates(
     video: VideoMeta,
     transcript: list[TranscriptCue],
     heatmap: list[HeatmapPoint],
     chapters: list[ChapterInfo],
-    target_duration: int,
-) -> tuple[str, str, list[ClipSegment]]:
-    """Heuristic local highlight detector using YouTube Heatmap + transcript signals."""
+    window_len: float,
+    desired_total_windows: int,
+) -> list[dict]:
     duration = video.duration
-    max_total = float(min(60, max(15, target_duration)))
-
-    # If the video is already <= target_duration, return it as one clean clip
-    if duration <= max_total:
-        clip = ClipSegment(
-            id=uuid.uuid4().hex[:8],
-            start=0.0,
-            end=round(duration, 2),
-            title="Полное видео (уже до 1 минуты)",
-            reason="Оригинальное видео уже укладывается в выбранный лимит длительности.",
-            score=95,
-            excerpt=_excerpt_for_range(transcript, 0.0, duration),
-        )
-        short_title = video.title[:60]
-        summary = f"Видео «{video.title}» уже короче {int(max_total)} сек — подготовлено к формату Shorts/Reels."
-        return short_title, summary, [clip]
-
-    # Desired clip count & window duration
-    desired_clips = 3 if max_total >= 40 else 2
-    if duration < 90:
-        desired_clips = 2
-    window_len = max(12.0, min(22.0, max_total / desired_clips))
-
     candidates: list[dict] = []
 
     if transcript:
-        # Build sliding windows aligned to transcript cues
-        step = max(4.0, window_len / 2.5)
-        cursor = 0.0 if duration < 120 else min(10.0, duration * 0.05)
+        step = max(3.5, window_len / 2.8)
+        cursor = 0.0 if duration < 120 else min(10.0, duration * 0.04)
         end_limit = duration - 4.0 if duration > 90 else duration
 
-        while cursor < end_limit - 6.0:
+        while cursor < end_limit - 5.0:
             win_end = min(duration, cursor + window_len)
             cues_in = [c for c in transcript if c.end > cursor and c.start < win_end]
             if not cues_in:
                 cursor += step
                 continue
 
-            # Snap cleanly to first and last cue boundaries
             s = max(0.0, cues_in[0].start)
             e = min(duration, cues_in[-1].end)
             if e - s < 7.0:
@@ -367,20 +469,15 @@ def analyze_locally(
             word_count = len(words)
             wps = word_count / max(1.0, e - s)
 
-            # Signal 1: Speech activity & density (ideal 1.8 - 3.5 wps)
             pace_score = min(25.0, wps * 8.5)
-
-            # Signal 2: Hook keywords & numbers & expressiveness
             hook_hits = sum(1 for w in words if w in HOOK_WORDS)
             punct_hits = text.count("?") * 2 + text.count("!") * 1.5
             num_hits = min(3, len(re.findall(r"\b\d+[.,]?\d*%?\b", text)))
             content_score = min(35.0, hook_hits * 5.0 + punct_hits * 3.0 + num_hits * 3.5)
 
-            # Signal 3: YouTube Heatmap ("Most Replayed")
             hm = _heatmap_score(heatmap, s, e)
             hm_score = hm * 45.0
 
-            # Signal 4: Chapter bonus (near start of a chapter)
             ch_bonus = 0.0
             ch_name = ""
             for ch in chapters:
@@ -389,12 +486,11 @@ def analyze_locally(
                     ch_name = ch.title
                     break
 
-            # Signal 5: Penalty for intro/outro/sponsor phrases
             penalty = 0.0
             for phrase in PENALTY_PHRASES:
                 if phrase in lower:
                     penalty += 25.0
-            if duration > 180 and s > duration * 0.9:
+            if duration > 180 and s > duration * 0.92:
                 penalty += 15.0
 
             total_score = pace_score + content_score + hm_score + ch_bonus - penalty
@@ -425,7 +521,6 @@ def analyze_locally(
             cursor += step
 
     elif heatmap:
-        # Heatmap-only mode (no subtitles available)
         sorted_hm = sorted(heatmap, key=lambda p: p.value, reverse=True)
         for idx, pt in enumerate(sorted_hm):
             center = (pt.start_time + pt.end_time) / 2.0
@@ -442,64 +537,149 @@ def analyze_locally(
                 }
             )
 
-    # Fallback if neither transcript nor heatmap gave enough candidates
     if not candidates:
-        anchors = [0.12, 0.46, 0.74][:desired_clips]
-        labels = ["Завязка / Хук", "Основная мысль", "Кульминация"]
-        for i, frac in enumerate(anchors):
-            s = max(0.0, min(duration - window_len, duration * frac))
+        count = max(3, desired_total_windows)
+        labels = ["Завязка / Хук", "Основная мысль", "Кульминация", "Яркий момент", "Вывод"]
+        for i in range(count):
+            frac = (i + 0.5) / (count + 0.5)
+            s = max(0.0, min(max(0.0, duration - window_len), duration * frac))
             e = min(duration, s + window_len)
             candidates.append(
                 {
                     "start": round(s, 2),
                     "end": round(e, 2),
-                    "raw_score": 78.0 - i * 3.0,
-                    "title": labels[i] if i < len(labels) else f"Фрагмент #{i + 1}",
+                    "raw_score": 80.0 - i * 2.0,
+                    "title": labels[i % len(labels)] if i < len(labels) else f"Фрагмент #{i + 1}",
                     "reason": "Сбалансированная выборка по структуре видео (субтитры и heatmap недоступны).",
                     "excerpt": "",
                 }
             )
 
-    # Greedy non-overlapping top selection up to max_total
     candidates.sort(key=lambda c: c["raw_score"], reverse=True)
+    return candidates
+
+
+def analyze_locally(
+    video: VideoMeta,
+    transcript: list[TranscriptCue],
+    heatmap: list[HeatmapPoint],
+    chapters: list[ChapterInfo],
+    target_duration: int,
+    shorts_count: int = 1,
+) -> tuple[str, str, list[ClipSegment], list[ShortPack]]:
+    """Heuristic local highlight detector supporting 1..5 non-overlapping Shorts packs."""
+    duration = video.duration
+    max_total = float(min(60, max(15, target_duration)))
+    requested_packs = max(1, min(5, int(shorts_count or 1)))
+
+    if duration <= max_total:
+        clip = ClipSegment(
+            id=uuid.uuid4().hex[:8],
+            start=0.0,
+            end=round(duration, 2),
+            title="Полное видео (уже до 1 минуты)",
+            reason="Оригинальное видео уже укладывается в выбранный лимит длительности.",
+            score=95,
+            excerpt=_excerpt_for_range(transcript, 0.0, duration),
+        )
+        short_title = video.title[:60]
+        summary = f"Видео «{video.title}» уже короче {int(max_total)} сек — подготовлено к формату Shorts/Reels."
+        pack = ShortPack(
+            pack_id=f"pack_{uuid.uuid4().hex[:6]}",
+            short_title=short_title,
+            summary=summary,
+            score=95,
+            clips=[clip],
+        )
+        return short_title, summary, [clip], [pack]
+
+    desired_clips_per_pack = 3 if max_total >= 40 else 2
+    if duration < 90:
+        desired_clips_per_pack = 2
+    window_len = max(12.0, min(22.0, max_total / desired_clips_per_pack))
+
+    # Cap pack count based on video duration
+    max_possible_packs = max(1, int(duration // max(18.0, max_total * 0.7)))
+    effective_packs = min(requested_packs, max_possible_packs)
+
+    candidates = _score_local_candidates(
+        video=video,
+        transcript=transcript,
+        heatmap=heatmap,
+        chapters=chapters,
+        window_len=window_len,
+        desired_total_windows=effective_packs * desired_clips_per_pack,
+    )
+
     max_raw = max(c["raw_score"] for c in candidates) or 1.0
     min_raw = min(c["raw_score"] for c in candidates)
     spread = max(1.0, max_raw - min_raw)
+    min_gap = max(2.5, min(10.0, duration * 0.025))
 
-    picked: list[ClipSegment] = []
-    used_dur = 0.0
-    min_gap = max(3.0, min(12.0, duration * 0.04))
+    global_used: list[tuple[float, float]] = []
+    packs: list[ShortPack] = []
 
-    for cand in candidates:
-        c_dur = cand["end"] - cand["start"]
-        if any(not (cand["end"] + min_gap <= p.start or cand["start"] >= p.end + min_gap) for p in picked):
-            continue
-        if used_dur + c_dur > max_total + 1.5:
-            remaining = max_total - used_dur
-            if remaining >= 8.0 and len(picked) < desired_clips:
-                cand = {**cand, "end": round(cand["start"] + remaining, 2)}
-                c_dur = cand["end"] - cand["start"]
-            else:
+    for pack_idx in range(effective_packs):
+        picked: list[ClipSegment] = []
+        used_dur = 0.0
+
+        for cand in candidates:
+            cs, ce = cand["start"], cand["end"]
+            # Avoid overlap with clips already claimed by this or previous packs
+            if any(not (ce + min_gap <= us or cs >= ue + min_gap) for us, ue in global_used):
+                continue
+            if any(not (ce + min_gap <= p.start or cs >= p.end + min_gap) for p in picked):
                 continue
 
-        norm_score = int(round(72 + 26 * ((cand["raw_score"] - min_raw) / spread)))
-        picked.append(
-            ClipSegment(
-                id=uuid.uuid4().hex[:8],
-                start=cand["start"],
-                end=cand["end"],
-                title=cand["title"],
-                reason=cand["reason"],
-                score=max(60, min(98, norm_score)),
-                excerpt=cand["excerpt"],
+            c_dur = ce - cs
+            if used_dur + c_dur > max_total + 1.5:
+                remaining = max_total - used_dur
+                if remaining >= 8.0 and len(picked) < desired_clips_per_pack:
+                    ce = round(cs + remaining, 2)
+                    c_dur = ce - cs
+                else:
+                    continue
+
+            norm_score = int(round(72 + 26 * ((cand["raw_score"] - min_raw) / spread)))
+            picked.append(
+                ClipSegment(
+                    id=uuid.uuid4().hex[:8],
+                    start=cs,
+                    end=ce,
+                    title=cand["title"],
+                    reason=cand["reason"],
+                    score=max(60, min(98, norm_score)),
+                    excerpt=cand["excerpt"],
+                )
             )
-        )
-        used_dur += c_dur
-        if len(picked) >= desired_clips or used_dur >= max_total - 2.0:
+            used_dur += c_dur
+            if len(picked) >= desired_clips_per_pack or used_dur >= max_total - 2.0:
+                break
+
+        picked = _sanitize_and_trim_clips(picked, duration, max_total, transcript)
+        if not picked:
             break
 
-    picked = _sanitize_and_trim_clips(picked, duration, max_total, transcript)
-    short_title = video.title[:60]
+        for p in picked:
+            global_used.append((p.start, p.end))
+
+        pack_score = int(round(sum(c.score for c in picked) / len(picked)))
+        pack_dur = sum(c.end - c.start for c in picked)
+        if effective_packs == 1:
+            p_title = video.title[:60]
+        else:
+            lead = picked[0].title if picked and picked[0].title else f"Шорт #{pack_idx + 1}"
+            p_title = f"{lead[:50]}" if len(lead) >= 12 else f"{video.title[:46]} — Ч.{pack_idx + 1}"
+
+        packs.append(
+            ShortPack(
+                pack_id=f"pack_{uuid.uuid4().hex[:6]}",
+                short_title=p_title,
+                summary=f"Шорт #{pack_idx + 1}: {len(picked)} фрагм. ({pack_dur:.0f} сек) • оценка {pack_score}/100.",
+                score=pack_score,
+                clips=picked,
+            )
+        )
 
     signals = []
     if heatmap:
@@ -509,18 +689,26 @@ def analyze_locally(
     if chapters:
         signals.append("главам видео")
     signal_desc = " и ".join(signals) if signals else "структурной разметке ролика"
-    summary = (
-        f"Локальный анализ по {signal_desc}: отобрано {len(picked)} фрагм. "
-        f"общей длительностью {sum(c.end - c.start for c in picked):.0f} сек."
-    )
-    return short_title, summary, picked
+
+    primary = packs[0]
+    if len(packs) == 1:
+        overall_summary = (
+            f"Локальный анализ по {signal_desc}: отобрано {len(primary.clips)} фрагм. "
+            f"общей длительностью {sum(c.end - c.start for c in primary.clips):.0f} сек."
+        )
+    else:
+        overall_summary = (
+            f"Локальный анализ по {signal_desc}: собрано {len(packs)} разных шортсов "
+            f"(переключайтесь между вкладками ниже или соберите все пакетом)."
+        )
+
+    return primary.short_title, overall_summary, primary.clips, packs
 
 
 def _make_title_from_text(text: str, idx: int) -> str:
     cleaned = re.sub(r"\s+", " ", text).strip()
     if not cleaned:
         return f"Момент #{idx}"
-    # Grab first clause up to punctuation or 6 words
     first = re.split(r"[.!?]", cleaned)[0].strip()
     words = first.split()
     snippet = " ".join(words[:6])
@@ -538,67 +726,58 @@ async def analyze_video(
     chapters: list[ChapterInfo],
     target_duration: int = 55,
     mode: str = "auto",
+    shorts_count: int = 1,
     gemini_api_key: Optional[str] = None,
-    gemini_model: str = "gemini-2.5-flash",
-) -> tuple[str, Optional[str], str, str, list[ClipSegment]]:
+    gemini_model: str = DEFAULT_GEMINI_MODEL,
+) -> tuple[str, Optional[str], str, str, list[ClipSegment], list[ShortPack]]:
     """
-    Returns: (analysis_mode_used, notice, short_title, overall_summary, clips)
+    Returns: (analysis_mode_used, notice, short_title, overall_summary, clips, shorts_packs)
     """
     effective_key = (gemini_api_key or "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+    resolved_model, model_notice = normalize_gemini_model(gemini_model)
 
     if mode in ("auto", "ai") and effective_key:
         try:
-            short_title, summary, clips = await analyze_with_gemini(
+            short_title, summary, clips, packs = await analyze_with_gemini(
                 video=video,
                 transcript=transcript,
                 heatmap=heatmap,
                 chapters=chapters,
                 target_duration=target_duration,
                 api_key=effective_key,
-                model=gemini_model,
+                model=resolved_model,
+                shorts_count=shorts_count,
             )
-            return "ai", None, short_title, summary, clips
+            return "ai", model_notice, short_title, summary, clips, packs
         except Exception as exc:
-            if mode == "ai":
-                # Still fall back gracefully but explain why!
-                short_title, summary, clips = analyze_locally(
-                    video=video,
-                    transcript=transcript,
-                    heatmap=heatmap,
-                    chapters=chapters,
-                    target_duration=target_duration,
-                )
-                return (
-                    "local",
-                    f"ИИ-анализ не сработал ({exc}). Использован локальный режим.",
-                    short_title,
-                    summary,
-                    clips,
-                )
-            short_title, summary, clips = analyze_locally(
+            short_title, summary, clips, packs = analyze_locally(
                 video=video,
                 transcript=transcript,
                 heatmap=heatmap,
                 chapters=chapters,
                 target_duration=target_duration,
+                shorts_count=shorts_count,
             )
+            prefix = "ИИ-анализ не сработал" if mode == "ai" else "Переключение на локальный анализ"
             return (
                 "local",
-                f"Переключение на локальный анализ (Gemini: {exc}).",
+                f"{prefix} ({exc}). Использован локальный режим.",
                 short_title,
                 summary,
                 clips,
+                packs,
             )
 
     notice = None
     if mode == "ai" and not effective_key:
         notice = "API-ключ Gemini не задан — выполнен локальный анализ. Добавьте ключ в настройках для ИИ-режима."
 
-    short_title, summary, clips = analyze_locally(
+    short_title, summary, clips, packs = analyze_locally(
         video=video,
         transcript=transcript,
         heatmap=heatmap,
         chapters=chapters,
         target_duration=target_duration,
+        shorts_count=shorts_count,
     )
-    return "local", notice, short_title, summary, clips
+    return "local", notice, short_title, summary, clips, packs

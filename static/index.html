@@ -19,12 +19,15 @@
           </svg>
         </div>
         <div>
-          <div class="brand-name">ClipPulse</div>
-          <div class="brand-sub">YouTube → хайлайты до 60 сек</div>
+          <div class="brand-name">ClipPulse <span class="ver-tag">2.0</span></div>
+          <div class="brand-sub">YouTube → хайлайты, субтитры и пакеты Shorts</div>
         </div>
       </div>
 
       <div class="topbar-actions">
+        <button id="cacheBtn" class="mode-pill cache-pill" type="button" title="Размер локального кэша (нажмите, чтобы очистить)">
+          <span id="cacheStatusText">Кэш: 0 МБ</span>
+        </button>
         <button id="openSettingsBtn" class="mode-pill" type="button" title="Настроить Gemini API ключ">
           <span class="status-dot" id="aiStatusDot"></span>
           <span id="aiStatusText">Локальный режим</span>
@@ -41,9 +44,9 @@
     <!-- Hero / URL Input -->
     <section class="hero-card">
       <div class="hero-head">
-        <h1>Превратите любое YouTube-видео в <span class="gradient-text">ролик до 1 минуты</span></h1>
+        <h1>Превратите любое YouTube-видео в <span class="gradient-text">ролики до 1 минуты</span></h1>
         <p class="hero-desc">
-          Вставьте ссылку — программа проанализирует субтитры и пики интереса зрителей, подберёт лучшие фрагменты и соберёт готовый MP4 в формате 9:16 или 16:9.
+          Вставьте ссылку — студия проанализирует субтитры (или распознает речь через Whisper), пики интереса и соберёт 1 или сразу пакет готовых MP4 для Shorts/Reels.
         </p>
       </div>
 
@@ -75,10 +78,21 @@
           </label>
 
           <label class="inline-select">
+            <span>Шортсов</span>
+            <select id="shortsCount">
+              <option value="1" selected>1 ролик</option>
+              <option value="2">2 шортса</option>
+              <option value="3">3 шортса</option>
+              <option value="4">4 шортса</option>
+              <option value="5">5 шортсов</option>
+            </select>
+          </label>
+
+          <label class="inline-select">
             <span>Анализ</span>
             <select id="analysisMode">
               <option value="auto" selected>Гибридный (Авто)</option>
-              <option value="ai">ИИ (Gemini API)</option>
+              <option value="ai">ИИ (Gemini 4)</option>
               <option value="local">Локально (без ключа)</option>
             </select>
           </label>
@@ -96,10 +110,28 @@
 
     <!-- Analysis & Studio Workspace -->
     <section id="workspace" class="workspace hidden">
-      <!-- Video Info & Timeline Card -->
+      <!-- Video Info, Embedded YouTube Preview & Timeline Card -->
       <div class="card video-summary-card">
         <div class="video-meta-row">
-          <img id="videoThumb" class="video-thumb" src="" alt="Превью видео" />
+          <div class="preview-stage">
+            <div id="thumbWrap" class="thumb-wrap">
+              <img id="videoThumb" class="video-thumb-lg" src="" alt="Превью видео" />
+              <button id="activatePlayerBtn" type="button" class="thumb-play-overlay" title="Открыть встроенный предпросмотр YouTube">
+                <span class="play-circle">▶</span>
+                <span>Встроенный плеер</span>
+              </button>
+            </div>
+            <div id="ytPlayerContainer" class="yt-player-container hidden">
+              <div id="ytPlayerMount"></div>
+            </div>
+            <div class="preview-toolbar">
+              <span id="ytTimeReadout" class="yt-time-pill">00:00.0</span>
+              <span id="ytPreviewLabel" class="yt-preview-label">Нажмите ▶ на любом фрагменте для проверки</span>
+              <button id="ytStopBtn" type="button" class="mini-btn hidden" title="Остановить превью">■</button>
+              <a id="openOnYtLink" class="yt-ext-link" href="#" target="_blank" rel="noopener">YouTube ↗</a>
+            </div>
+          </div>
+
           <div class="video-meta-info">
             <div class="badge-row">
               <span id="modeUsedBadge" class="badge badge-accent">Локальный анализ</span>
@@ -110,12 +142,23 @@
             <h2 id="videoTitle" class="video-title">Название видео</h2>
             <div id="videoChannel" class="video-channel">Канал</div>
             <p id="overallSummary" class="overall-summary"></p>
+
+            <!-- Quick Whisper CTA if no subtitles -->
+            <div id="noSubtitlesBanner" class="whisper-banner hidden">
+              <div>
+                <strong>У видео нет субтитров на YouTube</strong>
+                <span>Можно распознать речь локально через Whisper и сразу вшить субтитры.</span>
+              </div>
+              <button id="quickWhisperBtn" type="button" class="btn btn-sm btn-secondary">
+                🎙 Распознать (Whisper)
+              </button>
+            </div>
           </div>
         </div>
 
         <div class="timeline-block">
           <div class="timeline-header">
-            <span class="timeline-label">Таймлайн видео и выбранные фрагменты</span>
+            <span class="timeline-label">Таймлайн видео и выбранные фрагменты (клик — перейти и проверить)</span>
             <span id="timelineLegend" class="timeline-legend"></span>
           </div>
           <div id="timelineBar" class="timeline-bar">
@@ -130,36 +173,115 @@
         </div>
       </div>
 
+      <!-- Multi-Short Pack Selector Bar -->
+      <div id="shortsPackBar" class="card pack-bar">
+        <div class="pack-bar-left">
+          <span class="pack-bar-label">Варианты шортсов:</span>
+          <div id="packTabs" class="pack-tabs"></div>
+          <button id="addPackBtn" type="button" class="btn btn-sm btn-ghost" title="Добавить ещё один вариант шортса">+ Шорт</button>
+        </div>
+        <div class="pack-bar-right">
+          <button id="batchRenderBtn" type="button" class="btn btn-sm btn-secondary hidden">
+            ⚡ Собрать все пакетом
+          </button>
+        </div>
+      </div>
+
       <!-- 2-column Studio Grid -->
       <div class="studio-grid">
-        <!-- Left: Clips Editor -->
+        <!-- Left: Clips & Subtitles Editor -->
         <div class="card clips-panel">
-          <div class="panel-header">
-            <div>
-              <h3>Выбранные хайлайты</h3>
-              <p class="panel-sub">Вы можете подправить таймкоды, отключить или добавить фрагменты</p>
-            </div>
-            <div class="total-meter" id="totalDurationMeter">
-              <span id="totalDurationText">0.0 / 60.0 сек</span>
-            </div>
-          </div>
-
-          <div class="short-title-group">
-            <label for="shortTitleInput">Название будущего ролика</label>
-            <input id="shortTitleInput" type="text" placeholder="Короткий заголовок..." />
-          </div>
-
-          <div id="overLimitBar" class="alert alert-warn hidden">
-            <span>Суммарная длительность превышает 60 секунд. Уменьшите фрагменты или нажмите кнопку:</span>
-            <button id="autoTrimBtn" type="button" class="btn btn-sm btn-secondary">Уместить в 58 сек</button>
-          </div>
-
-          <div id="clipsList" class="clips-list"></div>
-
-          <div class="clips-footer">
-            <button id="addClipBtn" type="button" class="btn btn-ghost">
-              + Добавить свой фрагмент
+          <div class="editor-tabs">
+            <button type="button" class="editor-tab active" data-tab="clips">
+              Фрагменты <span id="clipsCountBadge" class="tab-badge">0</span>
             </button>
+            <button type="button" class="editor-tab" data-tab="subtitles">
+              Субтитры и Whisper <span id="subsCountBadge" class="tab-badge">0</span>
+            </button>
+          </div>
+
+          <!-- TAB 1: CLIPS -->
+          <div id="clipsTabPane">
+            <div class="panel-header">
+              <div>
+                <h3>Выбранные хайлайты</h3>
+                <p class="panel-sub">Проверьте фрагменты в плеере, правьте таймкоды или добавьте свои</p>
+              </div>
+              <div class="total-meter" id="totalDurationMeter">
+                <span id="totalDurationText">0.0 / 60.0 сек</span>
+              </div>
+            </div>
+
+            <div class="short-title-group">
+              <label for="shortTitleInput">Название текущего шортса</label>
+              <input id="shortTitleInput" type="text" placeholder="Короткий заголовок..." />
+            </div>
+
+            <div id="overLimitBar" class="alert alert-warn hidden">
+              <span>Итоговая длительность превышает 60 секунд. Уменьшите фрагменты или нажмите:</span>
+              <button id="autoTrimBtn" type="button" class="btn btn-sm btn-secondary">Уместить в 58 сек</button>
+            </div>
+
+            <div id="clipsList" class="clips-list"></div>
+
+            <div class="clips-footer">
+              <button id="addClipBtn" type="button" class="btn btn-ghost">
+                + Добавить свой фрагмент
+              </button>
+            </div>
+          </div>
+
+          <!-- TAB 2: SUBTITLES EDITOR + WHISPER -->
+          <div id="subtitlesTabPane" class="hidden">
+            <div class="whisper-box">
+              <div class="whisper-box-head">
+                <div>
+                  <strong>Локальное распознавание речи (Whisper)</strong>
+                  <small id="whisperStatusHint">Генерирует точные таймкоды слов для видео без субтитров или взамен автосубтитров</small>
+                </div>
+              </div>
+              <div class="whisper-controls">
+                <label class="inline-select inline-select-sm">
+                  <span>Модель</span>
+                  <select id="whisperModelSelect">
+                    <option value="tiny">tiny (самая быстрая)</option>
+                    <option value="base" selected>base (баланс)</option>
+                    <option value="small">small (выше точность)</option>
+                  </select>
+                </label>
+                <label class="uniq-check">
+                  <input type="checkbox" id="whisperReanalyzeCheck" checked />
+                  <span>Переподобрать хайлайты</span>
+                </label>
+                <button id="runWhisperBtn" type="button" class="btn btn-sm btn-primary">
+                  🎙 Распознать речь
+                </button>
+              </div>
+
+              <div id="whisperProgressBox" class="progress-box hidden">
+                <div class="progress-top">
+                  <span id="whisperStageText">Подготовка Whisper...</span>
+                  <strong id="whisperPercentText">0%</strong>
+                </div>
+                <div class="progress-track">
+                  <div id="whisperProgressFill" class="progress-fill" style="width: 0%"></div>
+                </div>
+              </div>
+              <div id="whisperError" class="alert alert-error hidden"></div>
+            </div>
+
+            <div class="subs-toolbar">
+              <div class="chip-group" id="subsFilterGroup">
+                <button type="button" class="chip-btn active" data-filter="active_clips">В выбранных фрагментах</button>
+                <button type="button" class="chip-btn" data-filter="all">Весь транскрипт</button>
+              </div>
+              <button id="addCueBtn" type="button" class="btn btn-sm btn-ghost">+ Реплика</button>
+            </div>
+
+            <div id="subsEmptyHint" class="subs-empty hidden">
+              Субтитров пока нет. Запустите распознавание через Whisper выше или добавьте реплику вручную.
+            </div>
+            <div id="subtitlesList" class="subs-list"></div>
           </div>
         </div>
 
@@ -168,7 +290,7 @@
           <div class="panel-header">
             <div>
               <h3>Сборка видео</h3>
-              <p class="panel-sub">Формат, кадрирование и субтитры</p>
+              <p class="panel-sub">Формат, кадрирование, субтитры и уникализация</p>
             </div>
           </div>
 
@@ -194,19 +316,56 @@
 
           <div class="setting-group" id="cropModeGroup">
             <span class="setting-label">Кадрирование для 9:16</span>
-            <div class="segmented" id="cropModeButtons">
-              <button type="button" class="seg-btn active" data-value="crop">
+            <div class="segmented segmented-2x2" id="cropModeButtons">
+              <button type="button" class="seg-btn active" data-value="smart">
                 <span>
-                  <strong>Заполнение (Crop)</strong>
-                  <small>На весь экран по центру</small>
+                  <strong>🎯 Умный трекинг</strong>
+                  <small>Следит за лицом спикера</small>
+                </span>
+              </button>
+              <button type="button" class="seg-btn" data-value="split">
+                <span>
+                  <strong>👥 Split-Screen</strong>
+                  <small>2 спикера (подкаст)</small>
+                </span>
+              </button>
+              <button type="button" class="seg-btn" data-value="crop">
+                <span>
+                  <strong>Центр (Crop)</strong>
+                  <small>Классическая обрезка</small>
                 </span>
               </button>
               <button type="button" class="seg-btn" data-value="blur">
                 <span>
-                  <strong>Размытый фон (Blur)</strong>
+                  <strong>Размытый фон</strong>
                   <small>Весь кадр без обрезки</small>
                 </span>
               </button>
+            </div>
+          </div>
+
+          <!-- Live Frame & Subtitle Style Preview -->
+          <div class="setting-group">
+            <div class="setting-label-row">
+              <span class="setting-label">Живое превью кадра и субтитров</span>
+              <span id="wordSyncBadge" class="badge hidden">Пословный sync ✓</span>
+            </div>
+            <div class="live-preview-shell">
+              <div id="livePreviewCanvas" class="live-preview-canvas ratio-916-box mode-smart">
+                <div id="liveBgBlur" class="live-bg-blur hidden"></div>
+                <div id="liveSplitTop" class="live-split-pane hidden"></div>
+                <div id="liveSplitBot" class="live-split-pane hidden"></div>
+                <div id="liveMainImg" class="live-main-img"></div>
+                <div id="liveFaceGuide" class="live-face-guide"><span>Face AI</span></div>
+                <div id="liveProgressBar" class="live-progress-bar"></div>
+                <div id="liveHookBanner" class="live-hook-banner hidden">Заголовок ролика</div>
+                <div id="liveSubStage" class="live-sub-stage pos-bottom">
+                  <div id="liveSubText" class="live-sub-text style-karaoke"></div>
+                </div>
+                <div class="live-shorts-ui" aria-hidden="true">
+                  <span>♥</span><span>💬</span><span>↗</span>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -223,12 +382,40 @@
             <div id="subtitleOptionsBox" class="sub-panel">
               <div class="sub-panel-row">
                 <span class="mini-label">Стиль субтитров</span>
-                <div class="chip-group" id="subtitleStyleGroup">
-                  <button type="button" class="chip-btn active" data-value="karaoke">Караоке (акцент)</button>
+                <div class="chip-group chip-group-2x2" id="subtitleStyleGroup">
+                  <button type="button" class="chip-btn active" data-value="karaoke">Караоке</button>
+                  <button type="button" class="chip-btn" data-value="hormozi">🔥 Hormozi Pop</button>
                   <button type="button" class="chip-btn" data-value="neon_box">Неон-бокс</button>
                   <button type="button" class="chip-btn" data-value="classic">Классика</button>
                 </div>
               </div>
+
+              <div class="sub-panel-row sub-panel-grid-2">
+                <div>
+                  <span class="mini-label">Шрифт</span>
+                  <select id="subtitleFontSelect" class="compact-select">
+                    <option value="Arial" selected>Arial (классика)</option>
+                    <option value="Impact">Impact (Shorts / Hormozi)</option>
+                    <option value="Bahnschrift">Bahnschrift (стиль Bebas)</option>
+                    <option value="Segoe UI">Segoe UI (чистый)</option>
+                    <option value="Trebuchet MS">Trebuchet MS</option>
+                    <option value="Verdana">Verdana (широкий)</option>
+                    <option value="Montserrat">Montserrat</option>
+                  </select>
+                </div>
+                <div>
+                  <span class="mini-label">Цвет акцента</span>
+                  <div class="color-swatches" id="subtitleAccentGroup">
+                    <button type="button" class="swatch-btn active" data-color="#FFE500" style="--sw:#FFE500" title="Жёлтый"></button>
+                    <button type="button" class="swatch-btn" data-color="#39FF14" style="--sw:#39FF14" title="Неон-зелёный (Hormozi)"></button>
+                    <button type="button" class="swatch-btn" data-color="#FF3B5C" style="--sw:#FF3B5C" title="Розовый"></button>
+                    <button type="button" class="swatch-btn" data-color="#00E5FF" style="--sw:#00E5FF" title="Голубой"></button>
+                    <button type="button" class="swatch-btn" data-color="#FF8C00" style="--sw:#FF8C00" title="Оранжевый"></button>
+                    <button type="button" class="swatch-btn" data-color="#FFFFFF" style="--sw:#FFFFFF" title="Белый"></button>
+                  </div>
+                </div>
+              </div>
+
               <div class="sub-panel-row">
                 <span class="mini-label">Позиция</span>
                 <div class="chip-group" id="subtitlePosGroup">
@@ -237,6 +424,18 @@
                   <button type="button" class="chip-btn" data-value="top">Сверху</button>
                 </div>
               </div>
+              <div class="sub-panel-row">
+                <span class="mini-label">Размер шрифта</span>
+                <div class="chip-group" id="subtitleScaleGroup">
+                  <button type="button" class="chip-btn" data-value="sm">Мелкий</button>
+                  <button type="button" class="chip-btn active" data-value="md">Средний</button>
+                  <button type="button" class="chip-btn" data-value="lg">Крупный</button>
+                </div>
+              </div>
+              <label class="uniq-check">
+                <input type="checkbox" id="subtitleAnimCheck" checked />
+                <span>Pop-анимация слов при произнесении</span>
+              </label>
             </div>
           </div>
 
@@ -276,11 +475,50 @@
             </div>
           </div>
 
-          <button id="renderBtn" type="button" class="btn btn-primary btn-full btn-lg">
-            Создать видео до 1 минуты
-          </button>
+          <!-- Auto Jump-Cut Silence Removal -->
+          <div class="setting-group">
+            <label class="toggle-row" for="removeSilenceToggle">
+              <div>
+                <strong>✂️ Автовырезание пауз (Jump-Cut)</strong>
+                <small>Убирает тишину внутри речи с сохранением синхронизации субтитров</small>
+              </div>
+              <input id="removeSilenceToggle" type="checkbox" />
+              <span class="toggle-switch"></span>
+            </label>
+            <div id="silenceOptionsBox" class="sub-panel hidden">
+              <span class="mini-label">Агрессивность вырезания пауз</span>
+              <div class="chip-group" id="silencePresetGroup">
+                <button type="button" class="chip-btn" data-sec="0.75" data-db="-35">Мягко (0.75с)</button>
+                <button type="button" class="chip-btn active" data-sec="0.55" data-db="-32">Стандарт (0.55с)</button>
+                <button type="button" class="chip-btn" data-sec="0.35" data-db="-29">Динамично (0.35с)</button>
+              </div>
+            </div>
+          </div>
 
-          <!-- Render Progress -->
+          <!-- Pipeline Speed & Quality Options -->
+          <div class="setting-group">
+            <div class="pipeline-checks">
+              <label class="uniq-check" title="Для длинных видео скачивает только нужные отрезки вместо всего файла">
+                <input type="checkbox" id="partialDownloadCheck" checked />
+                <span>Быстрая загрузка отрезков</span>
+              </label>
+              <label class="uniq-check" title="Микро-фейд звука на склейках убирает щелчки между фрагментами">
+                <input type="checkbox" id="audioCrossfadeCheck" checked />
+                <span>Плавные стыки звука</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="render-actions-stack">
+            <button id="renderBtn" type="button" class="btn btn-primary btn-full btn-lg">
+              Создать видео до 1 минуты
+            </button>
+            <button id="renderBatchPanelBtn" type="button" class="btn btn-secondary btn-full hidden">
+              ⚡ Собрать все шортсы пакетом
+            </button>
+          </div>
+
+          <!-- Single Render Progress -->
           <div id="renderProgressBox" class="progress-box hidden">
             <div class="progress-top">
               <span id="renderStageText">Подготовка...</span>
@@ -289,6 +527,15 @@
             <div class="progress-track">
               <div id="renderProgressFill" class="progress-fill" style="width: 0%"></div>
             </div>
+          </div>
+
+          <!-- Batch Render Queue -->
+          <div id="batchQueueBox" class="batch-queue-box hidden">
+            <div class="batch-queue-head">
+              <strong>Пакетная сборка</strong>
+              <span id="batchQueueSummary" class="muted">0 / 0</span>
+            </div>
+            <div id="batchJobsList" class="batch-jobs-list"></div>
           </div>
 
           <div id="renderError" class="alert alert-error hidden"></div>
@@ -325,17 +572,17 @@
     </section>
   </main>
 
-  <!-- Settings Modal (Gemini API Key) -->
+  <!-- Settings Modal (Gemini API Key & Cache) -->
   <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
     <div class="modal-card">
       <div class="modal-header">
-        <h3 id="settingsTitle">Настройки ИИ-анализа (Gemini)</h3>
+        <h3 id="settingsTitle">Настройки ИИ и кэша</h3>
         <button id="closeSettingsBtn" type="button" class="icon-btn" aria-label="Закрыть">×</button>
       </div>
       <div class="modal-body">
         <p class="modal-desc">
-          Без ключа программа работает в <strong>локальном режиме</strong> (по YouTube Heatmap и анализу текста субтитров).
-          Если добавить API-ключ <strong>Google Gemini</strong>, ИИ будет сам выбирать самые виральные хуки и формулировать заголовки.
+          Без ключа программа работает в <strong>локальном режиме</strong> (по YouTube Heatmap и тексту субтитров).
+          С API-ключом <strong>Google Gemini 4</strong> ИИ сам выбирает лучшие хуки, сюжетные связки и пакеты шортсов.
         </p>
 
         <div class="field-group">
@@ -350,9 +597,20 @@
         <div class="field-group">
           <label for="geminiModelSelect">Модель Gemini</label>
           <select id="geminiModelSelect">
-            <option value="gemini-2.5-flash" selected>gemini-2.5-flash (быстрая и точная)</option>
-            <option value="gemini-2.0-flash">gemini-2.0-flash (запасная)</option>
+            <option value="gemini-4-hydrogen" selected>Gemini 4 Hydrogen (быстрая и сбалансированная)</option>
+            <option value="gemini-4-argon">Gemini 4 Argon (эффективное рассуждение)</option>
+            <option value="gemini-4-neon">Gemini 4 Neon (высокая точность и виральность)</option>
+            <option value="gemini-4-carbon">Gemini 4 Carbon (флагманская модель)</option>
+            <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (ультрабыстрая и экономная)</option>
           </select>
+        </div>
+
+        <div class="cache-modal-box">
+          <div>
+            <strong>Локальный кэш видео и сегментов</strong>
+            <small id="modalCacheInfo">0 файлов • 0 МБ (автоочистка > 2 ГБ / 7 дн.)</small>
+          </div>
+          <button id="modalClearCacheBtn" type="button" class="btn btn-sm btn-secondary">Очистить</button>
         </div>
       </div>
       <div class="modal-footer">

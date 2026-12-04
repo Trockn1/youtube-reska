@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
+import shutil
+import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
@@ -10,8 +15,17 @@ from urllib.parse import urlparse
 import httpx
 import imageio_ffmpeg
 import yt_dlp
+from yt_dlp.utils import download_range_func
 
-from .models import ChapterInfo, HeatmapPoint, TranscriptCue, VideoMeta
+from .models import (
+    CacheStats,
+    ChapterInfo,
+    HeatmapPoint,
+    RenderClipInput,
+    TranscriptCue,
+    VideoMeta,
+    WordTiming,
+)
 
 
 YOUTUBE_HOSTS = {
@@ -22,6 +36,157 @@ YOUTUBE_HOSTS = {
     "youtu.be",
     "www.youtu.be",
 }
+
+_LOCKS_GUARD = threading.Lock()
+_DOWNLOAD_LOCKS: dict[str, threading.Lock] = {}
+
+_FFMPEG_CACHE_LOCK = threading.Lock()
+_FFMPEG_RESOLVED: Optional[tuple[str, str]] = None
+
+
+def _get_lock(key: str) -> threading.Lock:
+    with _LOCKS_GUARD:
+        lock = _DOWNLOAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _DOWNLOAD_LOCKS[key] = lock
+        return lock
+
+
+def _ffmpeg_supports_ass(exe: str) -> bool:
+    try:
+        proc = subprocess.run(
+            [exe, "-hide_banner", "-filters"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        return " ass " in (proc.stdout or "")
+    except Exception:
+        return False
+
+
+def get_ffmpeg_info() -> tuple[str, str]:
+    """Resolve best FFmpeg binary: prefer system FFmpeg with libass, fallback to imageio-ffmpeg."""
+    global _FFMPEG_RESOLVED
+    with _FFMPEG_CACHE_LOCK:
+        if _FFMPEG_RESOLVED is not None:
+            return _FFMPEG_RESOLVED
+
+        sys_ffmpeg = shutil.which("ffmpeg")
+        if sys_ffmpeg and _ffmpeg_supports_ass(sys_ffmpeg):
+            _FFMPEG_RESOLVED = (sys_ffmpeg, "system")
+            return _FFMPEG_RESOLVED
+
+        bundled = imageio_ffmpeg.get_ffmpeg_exe()
+        _FFMPEG_RESOLVED = (bundled, "imageio-ffmpeg")
+        return _FFMPEG_RESOLVED
+
+
+def get_ffmpeg_exe() -> str:
+    return get_ffmpeg_info()[0]
+
+
+def get_cache_config() -> tuple[float, int]:
+    try:
+        max_gb = max(0.2, float(os.environ.get("CLIPPULSE_CACHE_MAX_GB", "2.0")))
+    except ValueError:
+        max_gb = 2.0
+    try:
+        max_days = max(1, int(os.environ.get("CLIPPULSE_CACHE_MAX_DAYS", "7")))
+    except ValueError:
+        max_days = 7
+    return max_gb, max_days
+
+
+def _iter_cache_files(cache_dir: Path) -> list[Path]:
+    if not cache_dir.exists():
+        return []
+    files: list[Path] = []
+    for p in cache_dir.rglob("*"):
+        if p.is_file():
+            files.append(p)
+    return files
+
+
+def get_cache_stats(cache_dir: Path) -> CacheStats:
+    max_gb, max_days = get_cache_config()
+    files = _iter_cache_files(cache_dir)
+    total = 0
+    for f in files:
+        try:
+            total += f.stat().st_size
+        except OSError:
+            continue
+    return CacheStats(
+        file_count=len(files),
+        total_bytes=total,
+        total_mb=round(total / (1024 * 1024), 2),
+        max_gb=max_gb,
+        max_days=max_days,
+    )
+
+
+def prune_cache(cache_dir: Path, keep_paths: Optional[set[Path]] = None) -> int:
+    """Prune expired and over-quota cached media files (LRU by mtime)."""
+    if not cache_dir.exists():
+        return 0
+    keep_resolved = {p.resolve() for p in (keep_paths or set())}
+    max_gb, max_days = get_cache_config()
+    max_bytes = int(max_gb * 1024 * 1024 * 1024)
+    cutoff = time.time() - max_days * 86400
+
+    removed = 0
+    remaining: list[tuple[float, int, Path]] = []
+
+    for f in _iter_cache_files(cache_dir):
+        try:
+            resolved = f.resolve()
+            st = f.stat()
+        except OSError:
+            continue
+        if resolved in keep_resolved:
+            continue
+        if st.st_mtime < cutoff:
+            try:
+                f.unlink()
+                removed += 1
+            except OSError:
+                pass
+        else:
+            remaining.append((st.st_mtime, st.st_size, f))
+
+    total_size = sum(item[1] for item in remaining)
+    if total_size > max_bytes:
+        remaining.sort(key=lambda item: item[0])  # oldest first
+        for _, size, f in remaining:
+            if total_size <= max_bytes:
+                break
+            try:
+                f.unlink()
+                total_size -= size
+                removed += 1
+            except OSError:
+                pass
+
+    return removed
+
+
+def clear_cache(cache_dir: Path) -> dict[str, int]:
+    removed = 0
+    freed = 0
+    for f in _iter_cache_files(cache_dir):
+        try:
+            size = f.stat().st_size
+            f.unlink()
+            removed += 1
+            freed += size
+        except OSError:
+            pass
+    return {"removed_files": removed, "freed_bytes": freed}
 
 
 def validate_youtube_url(url: str) -> str:
@@ -56,7 +221,6 @@ def _pick_subtitle_track(info: dict[str, Any]) -> tuple[Optional[str], Optional[
 
         candidate_langs = [l for l in preferred_langs if l in tracks]
         if not candidate_langs:
-            # Also match prefix like ru-RU or en-GB
             for pref in preferred_langs:
                 for key in tracks:
                     if key.lower().startswith(pref.lower()) and key not in candidate_langs:
@@ -66,7 +230,6 @@ def _pick_subtitle_track(info: dict[str, Any]) -> tuple[Optional[str], Optional[
 
         for lang in candidate_langs:
             formats = tracks.get(lang) or []
-            # Prefer json3 -> vtt -> srv3
             for ext in ("json3", "vtt"):
                 for fmt in formats:
                     if fmt.get("ext") == ext and fmt.get("url"):
@@ -101,10 +264,33 @@ def _parse_json3_subtitles(raw_text: str) -> list[TranscriptCue]:
             continue
         start = round(start_ms / 1000.0, 3)
         end = round((start_ms + max(dur_ms, 500)) / 1000.0, 3)
+
+        # Extract word-level tOffsetMs from YouTube json3 when present
+        words: list[WordTiming] = []
+        has_offsets = any(isinstance(s, dict) and s.get("tOffsetMs") is not None for s in segs)
+        if has_offsets:
+            raw_tokens: list[tuple[float, str]] = []
+            for s in segs:
+                if not isinstance(s, dict):
+                    continue
+                tok = _clean_text(str(s.get("utf8", "")))
+                if not tok:
+                    continue
+                off_ms = float(s.get("tOffsetMs") or 0.0)
+                t_sec = round((start_ms + off_ms) / 1000.0, 3)
+                for sub_tok in tok.split():
+                    raw_tokens.append((t_sec, sub_tok))
+            for idx, (wt_s, w_txt) in enumerate(raw_tokens):
+                if idx + 1 < len(raw_tokens):
+                    wt_e = max(wt_s + 0.08, raw_tokens[idx + 1][0])
+                else:
+                    wt_e = max(wt_s + 0.15, end)
+                words.append(WordTiming(start=wt_s, end=round(min(end, wt_e), 3), word=w_txt))
+
         if cues and text == cues[-1].text:
             cues[-1].end = max(cues[-1].end, end)
             continue
-        cues.append(TranscriptCue(start=start, end=end, text=text))
+        cues.append(TranscriptCue(start=start, end=end, text=text, words=words))
 
     return _normalize_cues(cues)
 
@@ -163,19 +349,25 @@ def _normalize_cues(cues: list[TranscriptCue]) -> list[TranscriptCue]:
             continue
         if merged:
             prev = merged[-1]
-            # Auto-captions often emit rolling prefixes: "hello" then "hello world"
             if cue.text.lower().startswith(prev.text.lower()) and (cue.start - prev.start) < 4.5:
                 prev.text = cue.text
                 prev.end = max(prev.end, cue.end)
+                if cue.words:
+                    prev.words = cue.words
                 continue
-            # Or repeat the last sentence at the start of the next cue
             if prev.text.lower() == cue.text.lower() and (cue.start - prev.end) < 2.0:
                 prev.end = max(prev.end, cue.end)
                 continue
-            # Clamp overlap so subtitles never stack weirdly
             if cue.start < prev.end:
                 prev.end = max(prev.start + 0.2, round(cue.start - 0.02, 3))
-        merged.append(TranscriptCue(start=cue.start, end=max(cue.end, cue.start + 0.3), text=cue.text))
+        merged.append(
+            TranscriptCue(
+                start=cue.start,
+                end=max(cue.end, cue.start + 0.3),
+                text=cue.text,
+                words=cue.words,
+            )
+        )
 
     return merged
 
@@ -262,9 +454,30 @@ def fetch_video_bundle(url: str) -> tuple[VideoMeta, list[TranscriptCue], list[H
         view_count=info.get("view_count"),
         has_transcript=len(transcript) > 0,
         transcript_language=lang if transcript else None,
+        transcript_source="youtube" if transcript else None,
+        has_word_timings=any(bool(c.words) for c in transcript),
         has_heatmap=len(heatmap) > 0,
     )
     return meta, transcript, heatmap, chapters
+
+
+def _probe_media_duration(ffmpeg_exe: str, path: Path) -> Optional[float]:
+    try:
+        proc = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-i", str(path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr or "")
+        if m:
+            return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    except Exception:
+        pass
+    return None
 
 
 def download_video_cached(
@@ -273,61 +486,313 @@ def download_video_cached(
     cache_dir: Path,
     progress_cb: Optional[Callable[[int, str], None]] = None,
 ) -> Path:
-    """Download video into cache_dir/{video_id}.mp4 (reuses existing cache)."""
+    """Download full video into cache_dir/{video_id}.mp4 (reuses existing cache, thread-safe)."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", video_id)
     target_mp4 = cache_dir / f"{safe_id}.mp4"
 
-    if target_mp4.exists() and target_mp4.stat().st_size > 100_000:
+    lock = _get_lock(f"full:{safe_id}")
+    with lock:
+        prune_cache(cache_dir, keep_paths={target_mp4})
+        if target_mp4.exists() and target_mp4.stat().st_size > 100_000:
+            try:
+                target_mp4.touch()
+            except OSError:
+                pass
+            if progress_cb:
+                progress_cb(45, "Видео найдено в локальном кэше...")
+            return target_mp4
+
+        ffmpeg_exe = get_ffmpeg_exe()
+        outtmpl = str(cache_dir / f"{safe_id}.%(ext)s")
+
+        def hook(d: dict[str, Any]) -> None:
+            if not progress_cb:
+                return
+            status = d.get("status")
+            if status == "downloading":
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                downloaded = d.get("downloaded_bytes") or 0
+                if total > 0:
+                    pct = int(min(45, max(5, (downloaded / total) * 40 + 5)))
+                    progress_cb(pct, f"Скачивание исходного видео ({int(downloaded / total * 100)}%)...")
+                else:
+                    progress_cb(15, "Скачивание исходного видео...")
+            elif status == "finished":
+                progress_cb(48, "Объединение видео и аудио дорожек...")
+
+        ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "ffmpeg_location": ffmpeg_exe,
+            "format": (
+                "bestvideo[height<=1080][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
+                "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
+                "best[height<=1080][ext=mp4]/"
+                "bestvideo[height<=1080]+bestaudio/best"
+            ),
+            "merge_output_format": "mp4",
+            "outtmpl": outtmpl,
+            "progress_hooks": [hook],
+            "socket_timeout": 30,
+        }
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([url])
+
+        if target_mp4.exists() and target_mp4.stat().st_size > 100_000:
+            return target_mp4
+
+        matches = sorted(cache_dir.glob(f"{safe_id}.*"), key=lambda p: p.stat().st_size, reverse=True)
+        for m in matches:
+            if m.suffix.lower() in {".mp4", ".mkv", ".webm"} and m.stat().st_size > 100_000:
+                return m
+
+        raise RuntimeError("Не удалось скачать видео с YouTube.")
+
+
+def merge_clip_ranges(
+    clips: list[RenderClipInput],
+    video_duration: Optional[float] = None,
+    pad_sec: float = 2.0,
+    merge_gap: float = 6.0,
+) -> list[tuple[float, float]]:
+    """Merge nearby padded clip intervals into compact download ranges."""
+    if not clips:
+        return []
+    intervals: list[tuple[float, float]] = []
+    for c in clips:
+        s = max(0.0, round(float(c.start) - pad_sec, 2))
+        e = round(float(c.end) + pad_sec, 2)
+        if video_duration and video_duration > 0:
+            e = min(round(video_duration, 2), e)
+        if e > s + 0.5:
+            intervals.append((s, e))
+
+    intervals.sort(key=lambda x: x[0])
+    merged: list[tuple[float, float]] = []
+    for s, e in intervals:
+        if merged and s <= merged[-1][1] + merge_gap:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _download_single_segment(
+    url: str,
+    safe_id: str,
+    r_start: float,
+    r_end: float,
+    seg_dir: Path,
+    ffmpeg_exe: str,
+) -> Path:
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    seg_key = f"{safe_id}_{int(round(r_start * 10))}_{int(round(r_end * 10))}"
+    target_mp4 = seg_dir / f"{seg_key}.mp4"
+
+    lock = _get_lock(f"seg:{seg_key}")
+    with lock:
+        if target_mp4.exists() and target_mp4.stat().st_size > 30_000:
+            try:
+                target_mp4.touch()
+            except OSError:
+                pass
+            return target_mp4
+
+        outtmpl = str(seg_dir / f"{seg_key}.%(ext)s")
+        ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "ffmpeg_location": ffmpeg_exe,
+            "format": (
+                "bestvideo[height<=1080][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
+                "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
+                "best[height<=1080][ext=mp4]/"
+                "bestvideo[height<=1080]+bestaudio/best"
+            ),
+            "merge_output_format": "mp4",
+            "download_ranges": download_range_func(None, [(r_start, r_end)]),
+            "force_keyframes_at_cuts": True,
+            "outtmpl": outtmpl,
+            "socket_timeout": 30,
+        }
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([url])
+
+        candidate: Optional[Path] = None
+        if target_mp4.exists() and target_mp4.stat().st_size > 30_000:
+            candidate = target_mp4
+        else:
+            matches = sorted(seg_dir.glob(f"{seg_key}.*"), key=lambda p: p.stat().st_size, reverse=True)
+            for m in matches:
+                if m.suffix.lower() in {".mp4", ".mkv", ".webm"} and m.stat().st_size > 30_000:
+                    candidate = m
+                    break
+
+        if not candidate:
+            raise RuntimeError("Сегмент не был загружен.")
+
+        expected_dur = max(1.0, r_end - r_start)
+        actual_dur = _probe_media_duration(ffmpeg_exe, candidate)
+        if actual_dur is not None and actual_dur < expected_dur * 0.5:
+            try:
+                candidate.unlink()
+            except OSError:
+                pass
+            raise RuntimeError(f"Длительность сегмента ({actual_dur:.1f}s) меньше ожидаемой ({expected_dur:.1f}s).")
+
+        return candidate
+
+
+def download_clips_media(
+    url: str,
+    video_id: str,
+    clips: list[RenderClipInput],
+    cache_dir: Path,
+    partial_download: bool = True,
+    video_duration: Optional[float] = None,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+) -> list[tuple[Path, float, float]]:
+    """
+    Prepare local media sources for each clip.
+    Returns list of (media_path, local_start, local_end) matching `clips`.
+    Uses fast partial segment download for long videos when full video isn't cached,
+    with automatic fallback to full cached download.
+    """
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", video_id)
+    full_mp4 = cache_dir / f"{safe_id}.mp4"
+
+    # Reuse full cache immediately if already downloaded
+    if full_mp4.exists() and full_mp4.stat().st_size > 100_000:
+        try:
+            full_mp4.touch()
+        except OSError:
+            pass
         if progress_cb:
             progress_cb(45, "Видео найдено в локальном кэше...")
-        return target_mp4
+        return [(full_mp4, float(c.start), float(c.end)) for c in clips]
 
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    outtmpl = str(cache_dir / f"{safe_id}.%(ext)s")
+    total_clips_dur = sum(max(0.0, float(c.end) - float(c.start)) for c in clips)
+    should_partial = (
+        partial_download
+        and len(clips) > 0
+        and (
+            video_duration is None
+            or video_duration > 180.0
+            or total_clips_dur < video_duration * 0.5
+        )
+    )
 
-    def hook(d: dict[str, Any]) -> None:
-        if not progress_cb:
-            return
-        status = d.get("status")
-        if status == "downloading":
-            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-            downloaded = d.get("downloaded_bytes") or 0
-            if total > 0:
-                pct = int(min(45, max(5, (downloaded / total) * 40 + 5)))
-                progress_cb(pct, f"Скачивание исходного видео ({int(downloaded / total * 100)}%)...")
-            else:
-                progress_cb(15, "Скачивание исходного видео...")
-        elif status == "finished":
-            progress_cb(48, "Объединение видео и аудио дорожек...")
+    if should_partial:
+        ranges = merge_clip_ranges(clips, video_duration=video_duration, pad_sec=2.0, merge_gap=6.0)
+        ffmpeg_exe = get_ffmpeg_exe()
+        seg_dir = cache_dir / "segments"
+        try:
+            seg_files: list[tuple[float, float, Path]] = []
+            keep_set: set[Path] = set()
+            for idx, (r_start, r_end) in enumerate(ranges):
+                if progress_cb:
+                    pct = int(8 + (idx / max(1, len(ranges))) * 36)
+                    progress_cb(
+                        pct,
+                        f"Быстрое скачивание отрезка {idx + 1}/{len(ranges)} ({r_start:.0f}–{r_end:.0f} с)...",
+                    )
+                seg_path = _download_single_segment(url, safe_id, r_start, r_end, seg_dir, ffmpeg_exe)
+                seg_files.append((r_start, r_end, seg_path))
+                keep_set.add(seg_path)
 
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "ffmpeg_location": ffmpeg_exe,
-        "format": (
-            "bestvideo[height<=1080][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
-            "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
-            "best[height<=1080][ext=mp4]/"
-            "bestvideo[height<=1080]+bestaudio/best"
-        ),
-        "merge_output_format": "mp4",
-        "outtmpl": outtmpl,
-        "progress_hooks": [hook],
-        "socket_timeout": 30,
-    }
+            prune_cache(cache_dir, keep_paths=keep_set)
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
+            mapped: list[tuple[Path, float, float]] = []
+            for c in clips:
+                cs, ce = float(c.start), float(c.end)
+                matched = None
+                for r_start, r_end, seg_path in seg_files:
+                    if cs >= r_start - 0.05 and ce <= r_end + 0.05:
+                        local_s = max(0.0, round(cs - r_start, 3))
+                        local_e = max(local_s + 0.3, round(ce - r_start, 3))
+                        matched = (seg_path, local_s, local_e)
+                        break
+                if matched is None:
+                    raise RuntimeError("Не удалось сопоставить клип со скачанным сегментом.")
+                mapped.append(matched)
 
-    if target_mp4.exists():
-        return target_mp4
+            if progress_cb:
+                progress_cb(46, f"Отрезки готовы ({len(ranges)} шт.) — запуск рендера...")
+            return mapped
+        except Exception:
+            if progress_cb:
+                progress_cb(10, "Переход на полное скачивание видео...")
 
-    # Fallback if yt-dlp wrote a slightly different extension
-    matches = sorted(cache_dir.glob(f"{safe_id}.*"), key=lambda p: p.stat().st_size, reverse=True)
-    for m in matches:
-        if m.suffix.lower() in {".mp4", ".mkv", ".webm"} and m.stat().st_size > 100_000:
-            return m
+    full_path = download_video_cached(
+        url=url,
+        video_id=video_id,
+        cache_dir=cache_dir,
+        progress_cb=progress_cb,
+    )
+    return [(full_path, float(c.start), float(c.end)) for c in clips]
 
-    raise RuntimeError("Не удалось скачать видео с YouTube.")
+
+def download_audio_cached(
+    url: str,
+    video_id: str,
+    cache_dir: Path,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+) -> Path:
+    """Download compact audio-only track for Whisper transcription (reuses full video if cached)."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", video_id)
+    full_mp4 = cache_dir / f"{safe_id}.mp4"
+    if full_mp4.exists() and full_mp4.stat().st_size > 100_000:
+        if progress_cb:
+            progress_cb(25, "Используем аудиодорожку из кэшированного видео...")
+        return full_mp4
+
+    lock = _get_lock(f"audio:{safe_id}")
+    with lock:
+        for ext in (".m4a", ".webm", ".opus", ".mp3", ".mp4"):
+            existing = cache_dir / f"{safe_id}_audio{ext}"
+            if existing.exists() and existing.stat().st_size > 20_000:
+                if progress_cb:
+                    progress_cb(25, "Аудиодорожка найдена в кэше...")
+                return existing
+
+        ffmpeg_exe = get_ffmpeg_exe()
+        outtmpl = str(cache_dir / f"{safe_id}_audio.%(ext)s")
+
+        def hook(d: dict[str, Any]) -> None:
+            if not progress_cb:
+                return
+            if d.get("status") == "downloading":
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                downloaded = d.get("downloaded_bytes") or 0
+                if total > 0:
+                    pct = int(min(28, max(4, (downloaded / total) * 24 + 4)))
+                    progress_cb(pct, f"Скачивание аудио для Whisper ({int(downloaded / total * 100)}%)...")
+
+        ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "ffmpeg_location": ffmpeg_exe,
+            "format": "bestaudio[ext=m4a]/bestaudio/best",
+            "outtmpl": outtmpl,
+            "progress_hooks": [hook],
+            "socket_timeout": 30,
+        }
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([url])
+
+        matches = sorted(cache_dir.glob(f"{safe_id}_audio.*"), key=lambda p: p.stat().st_size, reverse=True)
+        for m in matches:
+            if m.stat().st_size > 10_000:
+                prune_cache(cache_dir, keep_paths={m})
+                return m
+
+        raise RuntimeError("Не удалось скачать аудиодорожку для распознавания речи.")

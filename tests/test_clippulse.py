@@ -1,0 +1,511 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.analyzer import (
+    _extract_interaction_text,
+    analyze_locally,
+    normalize_gemini_model,
+)
+from backend.main import _build_content_disposition, app
+from backend.models import (
+    DEFAULT_GEMINI_MODEL,
+    HeatmapPoint,
+    RenderClipInput,
+    TranscriptCue,
+    UniqualizationOptions,
+    VideoMeta,
+    WordTiming,
+)
+from backend.reframe_service import (
+    build_smart_crop_x_expr,
+    is_face_tracking_available,
+)
+from backend.renderer import (
+    _escape_ffmpeg_filter_path,
+    generate_ass_overlay,
+    hex_to_ass_color,
+    render_short_video,
+)
+from backend.silence_service import detect_speech_intervals
+from backend.youtube_service import (
+    _parse_json3_subtitles,
+    _parse_vtt_subtitles,
+    clear_cache,
+    get_cache_stats,
+    get_ffmpeg_exe,
+    merge_clip_ranges,
+    prune_cache,
+    validate_youtube_url,
+)
+
+
+def _create_synthetic_video(out_path: Path, duration: float = 8.0) -> Path:
+    ffmpeg_exe = get_ffmpeg_exe()
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-hide_banner",
+        "-f",
+        "lavfi",
+        "-i",
+        f"testsrc2=size=640x360:rate=30:duration={duration}",
+        "-f",
+        "lavfi",
+        "-i",
+        f"sine=frequency=440:sample_rate=48000:duration={duration}",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        str(out_path),
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    assert res.returncode == 0, f"Failed to synthesize video: {res.stderr}"
+    return out_path
+
+
+def test_content_disposition_cyrillic_header_is_latin1_safe():
+    header = _build_content_disposition("Главный_секрет_Shorts.mp4", "short_abc123.mp4")
+    # Starlette encodes HTTP header values as latin-1
+    header.encode("latin-1")
+    assert 'filename="Shorts.mp4"' in header
+    assert "filename*=UTF-8''" in header
+    assert "%D0%93" in header  # UTF-8 percent-encoded Cyrillic 'Г'
+
+    pure_cyrillic = _build_content_disposition("Главный_секрет.mp4", "short_abc123.mp4")
+    pure_cyrillic.encode("latin-1")
+    assert 'filename="short_abc123.mp4"' in pure_cyrillic
+    assert "filename*=UTF-8''" in pure_cyrillic
+
+
+def test_escape_ffmpeg_filter_path_windows_safe(tmp_path: Path):
+    ass = tmp_path / "тест_subs.ass"
+    ass.write_text("test", encoding="utf-8")
+    escaped = _escape_ffmpeg_filter_path(ass)
+    assert "\\" not in escaped.replace(r"\:", "").replace(r"\'", "")
+    if os.name == "nt":
+        assert r"\:/" in escaped
+
+
+def test_normalize_gemini_model():
+    mdl, note = normalize_gemini_model("gemini-2.5-flash")
+    assert mdl == DEFAULT_GEMINI_MODEL
+    assert note is not None
+
+    mdl2, note2 = normalize_gemini_model("gemini-4-neon")
+    assert mdl2 == "gemini-4-neon"
+    assert note2 is None
+
+
+def test_extract_interaction_text_steps_and_outputs():
+    body_steps = {
+        "id": "int_1",
+        "steps": [
+            {"type": "thought", "content": [{"type": "text", "text": "thinking..."}]},
+            {"type": "model_output", "content": [{"type": "text", "text": '{"overall_summary": "ok", "shorts": []}'}]},
+        ],
+    }
+    assert _extract_interaction_text(body_steps) == '{"overall_summary": "ok", "shorts": []}'
+
+    body_outputs = {"outputs": [{"type": "text", "text": "hello"}]}
+    assert _extract_interaction_text(body_outputs) == "hello"
+
+
+def test_subtitle_parsers_and_dedup():
+    raw_json3 = json.dumps(
+        {
+            "events": [
+                {"tStartMs": 1000, "dDurationMs": 1000, "segs": [{"utf8": "Привет"}]},
+                {"tStartMs": 1500, "dDurationMs": 1500, "segs": [{"utf8": "Привет мир"}]},
+                {"tStartMs": 4000, "dDurationMs": 1500, "segs": [{"utf8": "Как дела?"}]},
+            ]
+        }
+    )
+    cues = _parse_json3_subtitles(raw_json3)
+    assert len(cues) == 2
+    assert cues[0].text == "Привет мир"
+    assert cues[1].text == "Как дела?"
+
+    raw_vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nПервая строка\n\n00:00:03.500 --> 00:00:05.000\nВторая строка\n"
+    vtt_cues = _parse_vtt_subtitles(raw_vtt)
+    assert len(vtt_cues) == 2
+    assert vtt_cues[0].start == 1.0
+
+
+def test_merge_clip_ranges():
+    clips = [
+        RenderClipInput(start=10.0, end=20.0),
+        RenderClipInput(start=24.0, end=32.0),  # within 6s gap after padding -> merged
+        RenderClipInput(start=120.0, end=135.0),  # separate range
+    ]
+    ranges = merge_clip_ranges(clips, video_duration=200.0, pad_sec=2.0, merge_gap=6.0)
+    assert len(ranges) == 2
+    assert ranges[0] == (8.0, 34.0)
+    assert ranges[1] == (118.0, 137.0)
+
+
+def test_cache_pruning_and_clear(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("CLIPPULSE_CACHE_MAX_DAYS", "3")
+    monkeypatch.setenv("CLIPPULSE_CACHE_MAX_GB", "0.2")
+
+    old_file = tmp_path / "old.mp4"
+    old_file.write_bytes(b"x" * 1024)
+    old_ts = time.time() - 5 * 86400
+    os.utime(old_file, (old_ts, old_ts))
+
+    fresh_file = tmp_path / "fresh.mp4"
+    fresh_file.write_bytes(b"y" * 2048)
+
+    removed = prune_cache(tmp_path)
+    assert removed == 1
+    assert not old_file.exists()
+    assert fresh_file.exists()
+
+    stats = get_cache_stats(tmp_path)
+    assert stats.file_count == 1
+    assert stats.total_bytes == 2048
+
+    cleared = clear_cache(tmp_path)
+    assert cleared["removed_files"] == 1
+    assert get_cache_stats(tmp_path).file_count == 0
+
+
+def test_multi_short_local_analyzer_non_overlapping():
+    video = VideoMeta(
+        video_id="demo123",
+        url="https://www.youtube.com/watch?v=demo123",
+        title="Большое интервью про технологии и ИИ",
+        channel="TechChannel",
+        duration=360.0,
+        thumbnail="",
+        has_transcript=True,
+        has_heatmap=True,
+    )
+    transcript = [
+        TranscriptCue(start=float(i * 4), end=float(i * 4 + 3.8), text=f"Главное правило номер {i}: почему это работает!")
+        for i in range(85)
+    ]
+    heatmap = [
+        HeatmapPoint(start_time=float(i * 20), end_time=float((i + 1) * 20), value=0.3 + (i % 5) * 0.16)
+        for i in range(18)
+    ]
+
+    title, summary, clips, packs = analyze_locally(
+        video=video,
+        transcript=transcript,
+        heatmap=heatmap,
+        chapters=[],
+        target_duration=45,
+        shorts_count=3,
+    )
+    assert len(packs) == 3
+    assert clips == packs[0].clips
+    assert title == packs[0].short_title
+    assert "3" in summary
+
+    # Verify packs do not overlap each other and each pack <= 45.5s
+    all_intervals = []
+    for p in packs:
+        dur = sum(c.end - c.start for c in p.clips)
+        assert dur <= 45.5
+        for c in p.clips:
+            for s, e in all_intervals:
+                assert c.end <= s + 0.05 or c.start >= e - 0.05
+            all_intervals.append((c.start, c.end))
+
+
+def test_ffmpeg_render_e2e_with_cyrillic_ass_and_multi_sources(tmp_path: Path):
+    src = _create_synthetic_video(tmp_path / "source.mp4", duration=8.0)
+    out = tmp_path / "rendered_short.mp4"
+
+    clips = [
+        RenderClipInput(start=0.5, end=2.5, title="Хук"),
+        RenderClipInput(start=4.0, end=6.0, title="Вывод"),
+    ]
+    transcript = [
+        TranscriptCue(start=0.5, end=2.4, text="Главный секрет монтажа на Windows!"),
+        TranscriptCue(start=4.0, end=5.9, text="Работает быстро и без ошибок."),
+    ]
+    uniq = UniqualizationOptions(
+        enabled=True,
+        preset="soft",
+        mirror_flip=False,
+        zoom_crop=True,
+        color_grade=True,
+        speed=1.04,
+        audio_pitch=True,
+        progress_bar=True,
+        top_hook_banner=True,
+        strip_metadata=True,
+    )
+
+    final_dur = render_short_video(
+        source_path=None,
+        clips=clips,
+        output_path=out,
+        aspect_ratio="9:16",
+        crop_mode="blur",
+        burn_subtitles=True,
+        subtitle_style="karaoke",
+        subtitle_position="bottom",
+        subtitle_scale="lg",
+        audio_crossfade=True,
+        uniqualization=uniq,
+        short_title="Тест кириллицы 2026",
+        transcript=transcript,
+        clip_sources=[(src, 0.5, 2.5), (src, 4.0, 6.0)],
+    )
+
+    assert out.exists()
+    assert out.stat().st_size > 20_000
+    assert 3.4 <= final_dur <= 4.2
+    # Temporary ASS file must be cleaned up
+    assert not out.with_suffix(".ass").exists()
+
+
+def test_generate_ass_overlay_scales(tmp_path: Path):
+    ass = tmp_path / "sub.ass"
+    res = generate_ass_overlay(
+        clips=[RenderClipInput(start=0.0, end=5.0)],
+        transcript=[TranscriptCue(start=0.2, end=3.0, text="Привет мир тест")],
+        aspect_ratio="9:16",
+        ass_path=ass,
+        subtitle_style="neon_box",
+        subtitle_scale="sm",
+    )
+    assert res is not None and res.exists()
+    txt = res.read_text(encoding="utf-8")
+    assert "Style: Default,Arial,60," in txt
+    assert "ПРИВЕТ" in txt and "МИР" in txt and "ТЕСТ" in txt
+
+
+def test_api_endpoints_and_cyrillic_download(tmp_path: Path, monkeypatch):
+    import backend.main as main_mod
+
+    monkeypatch.setattr(main_mod, "OUTPUT_DIR", tmp_path)
+    # Create fake rendered video with Cyrillic download filename
+    job_id = "testjob99"
+    (tmp_path / f"{job_id}.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * 512)
+    (tmp_path / f"{job_id}.json").write_text(
+        json.dumps(
+            {
+                "job_id": job_id,
+                "status": "done",
+                "progress": 100,
+                "stage": "Готово",
+                "output_url": f"/api/videos/{job_id}.mp4",
+                "download_filename": "Лучший_шорт_дня.mp4",
+                "short_title": "Лучший шорт дня",
+                "video_title": "Оригинал",
+                "video_id": "abc",
+                "created_at": "2026-12-04T00:00:00+00:00",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    client = TestClient(app)
+
+    r_health = client.get("/api/health")
+    assert r_health.status_code == 200
+    health_data = r_health.json()
+    assert health_data["status"] == "ok"
+    assert health_data["default_gemini_model"] == DEFAULT_GEMINI_MODEL
+    assert health_data["whisper_available"] is True
+    assert health_data["face_tracking_available"] is True
+    assert "Impact" in health_data["supported_subtitle_fonts"]
+
+    r_index = client.get("/")
+    assert r_index.status_code == 200
+    assert "ClipPulse" in r_index.text
+
+    # Download with Cyrillic filename must succeed without UnicodeEncodeError
+    r_dl = client.get(f"/api/videos/{job_id}.mp4?download=1")
+    assert r_dl.status_code == 200
+    assert "filename*=UTF-8''" in r_dl.headers.get("content-disposition", "")
+
+    # Path traversal attempt on /api/jobs/{job_id} must not escape
+    r_bad = client.get("/api/jobs/..%2F..%2Fsecret")
+    assert r_bad.status_code in (400, 404)
+
+    # Validate YouTube URL rejects non-YouTube URLs
+    with pytest.raises(ValueError):
+        validate_youtube_url("https://example.com/watch?v=123")
+
+
+def test_word_level_sync_json3_and_hormozi_ass(tmp_path: Path):
+    raw_json3 = json.dumps(
+        {
+            "events": [
+                {
+                    "tStartMs": 1000,
+                    "dDurationMs": 2000,
+                    "segs": [
+                        {"utf8": "Главный", "tOffsetMs": 0},
+                        {"utf8": " секрет", "tOffsetMs": 600},
+                        {"utf8": " роста", "tOffsetMs": 1350},
+                    ],
+                }
+            ]
+        }
+    )
+    cues = _parse_json3_subtitles(raw_json3)
+    assert len(cues) == 1
+    assert len(cues[0].words) == 3
+    assert cues[0].words[0].start == 1.0
+    assert cues[0].words[1].start == 1.6
+    assert cues[0].words[2].start == 2.35
+
+    assert hex_to_ass_color("#39FF14") == "&H0014FF39"
+
+    ass_path = tmp_path / "hormozi.ass"
+    res = generate_ass_overlay(
+        clips=[RenderClipInput(start=1.0, end=3.0)],
+        transcript=cues,
+        aspect_ratio="9:16",
+        ass_path=ass_path,
+        subtitle_style="hormozi",
+        subtitle_font="Impact",
+        subtitle_accent_color="#39FF14",
+        subtitle_animation=True,
+    )
+    assert res is not None and res.exists()
+    content = res.read_text(encoding="utf-8")
+    assert "Style: Default,Impact," in content
+    assert "&H0014FF39" in content
+    assert r"\t(0,75,\fscx118\fscy118)" in content
+    # Exact timestamp for 2nd word: 1.6 - 1.0 = 0.60s -> 0:00:00.60
+    assert "0:00:00.60" in content
+
+
+def test_smart_reframe_and_split_screen_e2e(tmp_path: Path):
+    assert is_face_tracking_available() is True
+
+    expr = build_smart_crop_x_expr([(0.0, 0.25), (1.5, 0.50), (3.0, 0.75)])
+    assert "if(lt(t," in expr
+    assert "clip(" in expr
+
+    src = _create_synthetic_video(tmp_path / "src_reframe.mp4", duration=4.0)
+    cues = [
+        TranscriptCue(
+            start=0.2,
+            end=3.2,
+            text="Умный трекинг работает отлично",
+            words=[
+                WordTiming(start=0.2, end=0.9, word="Умный"),
+                WordTiming(start=0.9, end=1.7, word="трекинг"),
+                WordTiming(start=1.7, end=2.4, word="работает"),
+                WordTiming(start=2.4, end=3.2, word="отлично"),
+            ],
+        )
+    ]
+
+    out_smart = tmp_path / "out_smart.mp4"
+    dur_smart = render_short_video(
+        source_path=src,
+        clips=[RenderClipInput(start=0.0, end=3.5)],
+        output_path=out_smart,
+        aspect_ratio="9:16",
+        crop_mode="smart",
+        subtitle_style="hormozi",
+        subtitle_font="Impact",
+        subtitle_accent_color="#39FF14",
+        subtitle_animation=True,
+        transcript=cues,
+    )
+    assert out_smart.exists() and out_smart.stat().st_size > 15_000
+    assert 3.0 <= dur_smart <= 3.8
+
+    out_split = tmp_path / "out_split.mp4"
+    dur_split = render_short_video(
+        source_path=src,
+        clips=[RenderClipInput(start=0.0, end=3.0)],
+        output_path=out_split,
+        aspect_ratio="9:16",
+        crop_mode="split",
+        burn_subtitles=False,
+    )
+    assert out_split.exists() and out_split.stat().st_size > 15_000
+    assert 2.6 <= dur_split <= 3.3
+
+
+def test_silence_removal_jump_cut_e2e(tmp_path: Path):
+    ffmpeg_exe = get_ffmpeg_exe()
+    src = tmp_path / "with_silence.mp4"
+    # 2s tone + 2s dead silence + 2s tone = 6s total
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-hide_banner",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=640x360:rate=30:duration=6",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=2",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=channel_layout=stereo:sample_rate=48000:d=2",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=520:sample_rate=48000:duration=2",
+        "-filter_complex",
+        "[1:a]aformat=channel_layouts=stereo[a1];[3:a]aformat=channel_layouts=stereo[a3];[a1][2:a][a3]concat=n=3:v=0:a=1[aout]",
+        "-map",
+        "0:v",
+        "-map",
+        "[aout]",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        str(src),
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    assert res.returncode == 0, res.stderr
+
+    kept = detect_speech_intervals(ffmpeg_exe, src, 0.0, 6.0, noise_db=-32.0, min_silence_sec=0.5)
+    assert len(kept) == 2
+    assert sum(e - s for s, e in kept) < 4.6
+
+    out = tmp_path / "jumpcut.mp4"
+    final_dur = render_short_video(
+        source_path=src,
+        clips=[RenderClipInput(start=0.0, end=6.0)],
+        output_path=out,
+        aspect_ratio="9:16",
+        crop_mode="crop",
+        remove_silence=True,
+        silence_threshold_db=-32.0,
+        min_silence_sec=0.5,
+        transcript=[
+            TranscriptCue(start=0.2, end=1.8, text="Первая фраза"),
+            TranscriptCue(start=4.2, end=5.8, text="Вторая фраза"),
+        ],
+    )
+    assert out.exists() and out.stat().st_size > 15_000
+    assert 3.8 <= final_dur <= 4.7
