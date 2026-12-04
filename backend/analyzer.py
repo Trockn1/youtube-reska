@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -422,17 +423,65 @@ def _heatmap_score(heatmap: list[HeatmapPoint], start: float, end: float) -> flo
     return (weighted_sum / total_w) if total_w > 0 else 0.0
 
 
+def _snap_to_natural_boundaries(
+    start: float,
+    end: float,
+    transcript: list[TranscriptCue],
+    duration: float,
+    max_shift: float = 2.4,
+) -> tuple[float, float]:
+    """Snap clip start/end to nearby sentence endings or speech pauses so clips never cut mid-sentence."""
+    if not transcript or end - start < 4.0:
+        return start, end
+
+    # Find best natural start boundary (first cue after a pause >= 0.35s or after sentence punctuation)
+    best_s = start
+    best_s_dist = max_shift + 0.01
+    for i, cue in enumerate(transcript):
+        dist = abs(cue.start - start)
+        if dist > max_shift:
+            continue
+        is_pause = i == 0 or (cue.start - transcript[i - 1].end) >= 0.35
+        prev_sentence_end = i > 0 and transcript[i - 1].text.rstrip().endswith((".", "!", "?", "…"))
+        if is_pause or prev_sentence_end:
+            weighted_dist = dist * (0.65 if prev_sentence_end else 0.85)
+            if weighted_dist < best_s_dist and end - cue.start >= 3.0:
+                best_s = cue.start
+                best_s_dist = weighted_dist
+
+    # Find best natural end boundary (cue ending with sentence punctuation or followed by pause >= 0.35s)
+    best_e = end
+    best_e_dist = max_shift + 0.01
+    for i, cue in enumerate(transcript):
+        dist = abs(cue.end - end)
+        if dist > max_shift:
+            continue
+        is_pause = (i == len(transcript) - 1) or (transcript[i + 1].start - cue.end) >= 0.35
+        ends_sentence = cue.text.rstrip().endswith((".", "!", "?", "…"))
+        if is_pause or ends_sentence:
+            weighted_dist = dist * (0.6 if ends_sentence else 0.85)
+            if weighted_dist < best_e_dist and cue.end - best_s >= 3.0:
+                best_e = cue.end
+                best_e_dist = weighted_dist
+
+    best_s = max(0.0, min(duration - 2.0, best_s))
+    best_e = max(best_s + 2.5, min(duration, best_e))
+    return round(best_s, 2), round(best_e, 2)
+
+
 def _sanitize_and_trim_clips(
     raw_clips: list[ClipSegment],
     duration: float,
     max_total: float,
     transcript: list[TranscriptCue],
 ) -> list[ClipSegment]:
-    """Clamp timestamps, remove invalid/overlapping ranges, and cap total duration <= max_total."""
+    """Clamp timestamps, snap to natural speech boundaries, remove overlaps, and cap total duration <= max_total."""
     valid: list[ClipSegment] = []
     for clip in raw_clips:
         s = max(0.0, min(max(0.0, duration - 1.0), float(clip.start)))
         e = max(s + 2.0, min(duration, float(clip.end)))
+        if transcript and (e - s) >= 5.0:
+            s, e = _snap_to_natural_boundaries(s, e, transcript, duration)
         if e - s < 2.0:
             continue
         clip.start = round(s, 2)
@@ -765,23 +814,35 @@ async def analyze_with_gemini(
                 "Content-Type": "application/json",
                 "x-goog-api-key": api_key,
             }
-            try:
-                resp = await client.post(url, headers=headers, json=payload)
-                if resp.status_code == 200:
-                    body = resp.json()
-                    raw_text = _extract_interaction_text(body)
-                    if raw_text:
-                        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip())
-                        data = json.loads(cleaned)
+            for attempt in range(2):
+                try:
+                    resp = await client.post(url, headers=headers, json=payload)
+                    if resp.status_code == 200:
+                        body = resp.json()
+                        raw_text = _extract_interaction_text(body)
+                        if raw_text:
+                            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip())
+                            data = json.loads(cleaned)
+                            break
+                        last_error = RuntimeError(f"Gemini API ({mdl}) вернул пустой ответ.")
                         break
-                    last_error = RuntimeError(f"Gemini API ({mdl}) вернул пустой ответ.")
-                else:
-                    err_msg = resp.text[:260]
-                    last_error = RuntimeError(f"Gemini API ({mdl}) вернул {resp.status_code}: {err_msg}")
-                    if resp.status_code in (400, 401, 403):
+                    elif resp.status_code in (429, 503) and attempt == 0:
+                        await asyncio.sleep(1.5)
+                        continue
+                    else:
+                        err_msg = resp.text[:260]
+                        last_error = RuntimeError(f"Gemini API ({mdl}) вернул {resp.status_code}: {err_msg}")
+                        if resp.status_code in (400, 401, 403):
+                            break
                         break
-            except Exception as exc:
-                last_error = exc
+                except Exception as exc:
+                    last_error = exc
+                    if attempt == 0:
+                        await asyncio.sleep(1.0)
+            if data is not None:
+                break
+            if isinstance(last_error, RuntimeError) and any(c in str(last_error) for c in (" 400:", " 401:", " 403:")):
+                break
 
     if not data:
         raise RuntimeError(str(last_error or "Gemini не вернул корректный ответ."))

@@ -34,6 +34,7 @@ from .models import (
     ClipSegment,
     ExportSrtRequest,
     ExportZipRequest,
+    RegenerateCoverRequest,
     RenderJob,
     RenderRequest,
     ScoreRequest,
@@ -703,7 +704,8 @@ def _run_render_pipeline(job_id: str, req: RenderRequest) -> None:
             if req.transcript:
                 uniq_on = bool(req.uniqualization.enabled and req.uniqualization.preset != "off")
                 eff_speed = float(req.uniqualization.speed) if uniq_on else 1.0
-                srt_content = generate_srt_text(valid_clips, req.transcript, speed=eff_speed)
+                synced_clips = meta_out.get("synced_clips") or valid_clips
+                srt_content = generate_srt_text(synced_clips, req.transcript, speed=eff_speed)
                 if srt_content.strip():
                     (OUTPUT_DIR / f"{job_id}.srt").write_text(srt_content, encoding="utf-8")
                     srt_url = f"/api/videos/{job_id}.srt"
@@ -966,6 +968,47 @@ def api_delete_history(job_id: str) -> dict:
     if not removed:
         raise HTTPException(status_code=404, detail="Видео не найдено.")
     return {"deleted": True, "job_id": safe}
+
+
+@app.post("/api/jobs/{job_id}/cover")
+def api_regenerate_cover(job_id: str, req: RegenerateCoverRequest) -> dict:
+    safe = _safe_id(job_id)
+    mp4 = OUTPUT_DIR / f"{safe}.mp4"
+    if not mp4.exists():
+        raise HTTPException(status_code=404, detail="Видеофайл не найден.")
+
+    meta_path = OUTPUT_DIR / f"{safe}.json"
+    meta: dict = {}
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+
+    title = (req.title or "").strip() or meta.get("short_title") or "ЛУЧШИЙ МОМЕНТ"
+    aspect = meta.get("aspect_ratio") or "9:16"
+    dur = float(meta.get("duration") or 10.0)
+    cover_path = OUTPUT_DIR / f"{safe}_cover.jpg"
+
+    res = generate_cover_image(
+        video_path=mp4,
+        cover_path=cover_path,
+        title=title,
+        aspect_ratio=aspect,
+        duration=dur,
+        subtitle_font=req.subtitle_font,
+        subtitle_accent_color=req.subtitle_accent_color,
+        frame_time=req.frame_time,
+    )
+    if not res:
+        raise HTTPException(status_code=500, detail="Не удалось сгенерировать обложку.")
+
+    cover_url = f"/api/videos/{safe}_cover.jpg"
+    if meta:
+        meta["cover_url"] = cover_url
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    _update_job(safe, cover_url=cover_url)
+    return {"cover_url": cover_url, "frame_time": req.frame_time}
 
 
 @app.get("/api/videos/{job_id}_cover.jpg")

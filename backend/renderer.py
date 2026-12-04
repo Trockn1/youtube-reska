@@ -13,9 +13,10 @@ from .models import (
     UniqualizationOptions,
 )
 from .reframe_service import (
-    analyze_clip_face_track,
+    analyze_clips_face_tracks,
     build_smart_crop_x_expr,
     build_split_screen_filter,
+    detect_best_face_score_in_frame,
 )
 from .silence_service import apply_silence_removal
 from .youtube_service import get_ffmpeg_exe
@@ -194,15 +195,34 @@ def _sanitize_font_name(font: str) -> str:
 def _split_words_into_chunks(
     timed_words: list[tuple[float, float, str]],
     max_words: int = 3,
+    max_chars: int = 20,
 ) -> list[list[tuple[float, float, str]]]:
+    """Group words into crisp 1-line/2-line subtitle chunks respecting both word count AND char width."""
     if not timed_words:
         return []
     chunks: list[list[tuple[float, float, str]]] = []
-    for i in range(0, len(timed_words), max_words):
-        chunks.append(timed_words[i : i + max_words])
+    cur: list[tuple[float, float, str]] = []
+    cur_len = 0
+
+    for item in timed_words:
+        w_len = len(item[2])
+        next_len = cur_len + (1 if cur else 0) + w_len
+        if cur and (len(cur) >= max_words or next_len > max_chars):
+            chunks.append(cur)
+            cur = [item]
+            cur_len = w_len
+        else:
+            cur.append(item)
+            cur_len = next_len
+    if cur:
+        chunks.append(cur)
+
+    # Merge lonely 1-word orphan into previous chunk if it fits within char budget
     if len(chunks) >= 2 and len(chunks[-1]) == 1 and len(chunks[-2]) <= max_words:
-        chunks[-2].extend(chunks[-1])
-        chunks.pop()
+        combined_len = sum(len(x[2]) for x in chunks[-2]) + len(chunks[-2]) + len(chunks[-1][0][2])
+        if combined_len <= max_chars + 4:
+            chunks[-2].extend(chunks[-1])
+            chunks.pop()
     return chunks
 
 
@@ -333,8 +353,10 @@ def generate_ass_overlay(
         offset = 0.0
         if aspect_ratio == "9:16":
             max_words = 2 if subtitle_style == "hormozi" else (3 if subtitle_style in ("karaoke", "neon_box") else 4)
+            max_chars = 16 if subtitle_style == "hormozi" else (21 if subtitle_style in ("karaoke", "neon_box") else 26)
         else:
             max_words = 4 if subtitle_style == "hormozi" else 7
+            max_chars = 30 if subtitle_style == "hormozi" else 46
 
         for clip in clips:
             c_start = float(clip.start)
@@ -349,7 +371,7 @@ def generate_ass_overlay(
                 timed_words = _extract_cue_timed_words(cue, c_start, c_end, offset, speed)
                 if not timed_words:
                     continue
-                for ch in _split_words_into_chunks(timed_words, max_words=max_words):
+                for ch in _split_words_into_chunks(timed_words, max_words=max_words, max_chars=max_chars):
                     chunk_events.append(ch)
 
             offset += c_dur
@@ -519,9 +541,9 @@ def _pick_best_cover_timestamp(video_path: Path, duration: float) -> float:
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
             sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
             brightness = float(np.mean(gray))
-            # Penalize very dark/black fade frames
             bright_factor = 1.0 if 45.0 <= brightness <= 215.0 else 0.35
-            score = sharpness * bright_factor
+            face_bonus = 1.0 + 1.8 * detect_best_face_score_in_frame(small)
+            score = sharpness * bright_factor * face_bonus
             if score > best_score:
                 best_score = score
                 best_t = t
@@ -708,6 +730,8 @@ def render_short_video(
         )
 
     valid_clips = [p[0] for p in valid_pairs]
+    if meta_out is not None:
+        meta_out["synced_clips"] = valid_clips
     raw_duration = sum(c.end - c.start for c in valid_clips)
 
     uniq = uniqualization or UniqualizationOptions(enabled=False, preset="off")
@@ -727,13 +751,10 @@ def render_short_video(
         if progress_cb:
             label = "Трекинг лиц спикера (Smart Reframe)..." if crop_mode == "smart" else "Поиск спикеров для Split-Screen..."
             progress_cb(50, label)
-        for idx, (_, (media_path, local_start, local_end)) in enumerate(valid_pairs):
-            per_clip_tracks[idx] = analyze_clip_face_track(
-                media_path=media_path,
-                start=local_start,
-                end=local_end,
-                sample_fps=2.2,
-            )
+        per_clip_tracks = analyze_clips_face_tracks(
+            [src for _, src in valid_pairs],
+            sample_fps=2.4,
+        )
 
     encoder_name, encoder_args = _resolve_encoder_args(ffmpeg_exe, encoder_mode=encoder_mode)
     if meta_out is not None:
@@ -741,6 +762,7 @@ def render_short_video(
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ass_path: Optional[Path] = None
+    filter_script_path: Optional[Path] = None
     top_hook_text = short_title if (uniq_on and uniq.top_hook_banner) else None
 
     use_music = bool(music_path and music_path.exists())
@@ -966,74 +988,92 @@ def render_short_video(
             cur_v = "subv"
 
         filter_complex = ";".join(filter_parts)
+        filter_script_path = output_path.with_suffix(".ffscript")
+        filter_script_path.write_text(filter_complex, encoding="utf-8")
 
-        cmd.extend(
+        base_cmd = list(cmd)
+        base_cmd.extend(
             [
-                "-filter_complex",
-                filter_complex,
+                "-filter_complex_script",
+                str(filter_script_path),
                 "-map",
                 f"[{cur_v}]",
             ]
         )
         if has_audio:
-            cmd.extend(["-map", f"[{cur_a}]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"])
+            base_cmd.extend(["-map", f"[{cur_a}]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"])
         else:
-            cmd.append("-an")
+            base_cmd.append("-an")
 
         if uniq_on and uniq.strip_metadata:
-            cmd.extend(["-map_metadata", "-1", "-map_chapters", "-1"])
+            base_cmd.extend(["-map_metadata", "-1", "-map_chapters", "-1"])
 
-        cmd.extend(
-            [
-                *encoder_args,
+        # Try chosen encoder (GPU if available); automatically fallback to CPU libx264 if GPU encoder fails at runtime
+        attempts: list[tuple[str, list[str]]] = [(encoder_name, encoder_args)]
+        if encoder_name != "libx264":
+            attempts.append(
+                ("libx264", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p"])
+            )
+
+        time_re = re.compile(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
+        last_tail = ""
+
+        for attempt_idx, (enc_name, enc_args) in enumerate(attempts):
+            run_cmd = [
+                *base_cmd,
+                *enc_args,
                 "-movflags",
                 "+faststart",
                 str(output_path),
             ]
-        )
+            if meta_out is not None:
+                meta_out["encoder_used"] = enc_name
 
-        if progress_cb:
-            enc_tag = f"GPU {encoder_name}" if encoder_name != "libx264" else "CPU libx264"
-            progress_cb(54, f"Кодирование видео ({enc_tag})...")
+            if progress_cb:
+                enc_tag = f"GPU {enc_name}" if enc_name != "libx264" else "CPU libx264"
+                if attempt_idx > 0:
+                    progress_cb(54, f"Переключение на {enc_tag}...")
+                else:
+                    progress_cb(54, f"Кодирование видео ({enc_tag})...")
 
-        time_re = re.compile(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        )
+            proc = subprocess.Popen(
+                run_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
 
-        stderr_tail: list[str] = []
-        assert proc.stderr is not None
-        for line in proc.stderr:
-            stderr_tail.append(line.rstrip())
-            if len(stderr_tail) > 40:
-                stderr_tail.pop(0)
-            m = time_re.search(line)
-            if m and progress_cb and final_duration > 0:
-                cur_s = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
-                frac = min(1.0, max(0.0, cur_s / final_duration))
-                pct = int(54 + frac * 43)
-                stage_label = (
-                    "Уникализация + субтитры..."
-                    if (uniq_on and ass_path)
-                    else ("Наложение субтитров..." if ass_path else "Склейка и рендер видео...")
-                )
-                progress_cb(pct, f"{stage_label} ({int(frac * 100)}%)")
+            stderr_tail: list[str] = []
+            assert proc.stderr is not None
+            for line in proc.stderr:
+                stderr_tail.append(line.rstrip())
+                if len(stderr_tail) > 40:
+                    stderr_tail.pop(0)
+                m = time_re.search(line)
+                if m and progress_cb and final_duration > 0:
+                    cur_s = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+                    frac = min(1.0, max(0.0, cur_s / final_duration))
+                    pct = int(54 + frac * 43)
+                    stage_label = (
+                        "Уникализация + субтитры..."
+                        if (uniq_on and ass_path)
+                        else ("Наложение субтитров..." if ass_path else "Склейка и рендер видео...")
+                    )
+                    progress_cb(pct, f"{stage_label} ({int(frac * 100)}%)")
 
-        ret = proc.wait()
-        if ret != 0 or not output_path.exists():
-            tail = "\n".join(stderr_tail[-12:])
-            raise RuntimeError(f"Ошибка FFmpeg при рендере:\n{tail}")
+            ret = proc.wait()
+            if ret == 0 and output_path.exists() and output_path.stat().st_size > 1000:
+                return round(final_duration, 2)
+            last_tail = "\n".join(stderr_tail[-12:])
 
-        return round(final_duration, 2)
+        raise RuntimeError(f"Ошибка FFmpeg при рендере:\n{last_tail}")
     finally:
-        if ass_path and ass_path.exists():
-            try:
-                ass_path.unlink()
-            except OSError:
-                pass
+        for tmp_f in (ass_path, filter_script_path):
+            if tmp_f and tmp_f.exists():
+                try:
+                    tmp_f.unlink()
+                except OSError:
+                    pass

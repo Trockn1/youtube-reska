@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from backend.analyzer import (
     _extract_interaction_text,
+    _snap_to_natural_boundaries,
     analyze_locally,
     compute_local_viral_metrics,
     normalize_gemini_model,
@@ -29,11 +30,13 @@ from backend.models import (
     WordTiming,
 )
 from backend.reframe_service import (
+    _smooth_trajectory_with_cuts,
     build_smart_crop_x_expr,
     is_face_tracking_available,
 )
 from backend.renderer import (
     _escape_ffmpeg_filter_path,
+    _split_words_into_chunks,
     detect_best_video_encoder,
     generate_ass_overlay,
     generate_cover_image,
@@ -786,3 +789,63 @@ def test_viral_score_engine_and_api_endpoint():
     assert data["overall_score"] == strong_vm.overall_score
     assert 1 <= data["viral_probability"] <= 99
     assert data["grade"] in ("S", "A", "B", "C", "D")
+
+
+def test_scene_cut_snap_char_wrap_natural_boundaries_and_cover_regen(tmp_path: Path, monkeypatch):
+    # 1) Scene-cut instant snap in face trajectory
+    pts = _smooth_trajectory_with_cuts([(0.0, 0.25, False), (0.5, 0.26, False), (1.0, 0.78, True)])
+    assert pts[-1][1] == 0.78  # snapped immediately on scene cut, not slowly drifted
+
+    # 2) Char-budget subtitle wrapping prevents long Russian words from overflowing
+    long_words = [
+        (0.0, 0.6, "ПРОГРАММИРОВАНИЕ"),
+        (0.6, 1.2, "ВОЗМОЖНОСТЕЙ"),
+        (1.2, 1.8, "АВТОМАТИЗАЦИИ"),
+    ]
+    chunks = _split_words_into_chunks(long_words, max_words=3, max_chars=20)
+    assert len(chunks) == 3  # each 13-16 char word gets its own clean line!
+
+    # 3) Natural pause / sentence boundary snapping
+    tx = [
+        TranscriptCue(start=0.0, end=2.0, text="Первая фраза закончена."),
+        TranscriptCue(start=2.6, end=6.0, text="Вторая важная мысль начинается здесь"),
+        TranscriptCue(start=6.1, end=10.5, text="и заканчивается чётким выводом!"),
+        TranscriptCue(start=11.2, end=14.0, text="Следующая тема"),
+    ]
+    ns, ne = _snap_to_natural_boundaries(1.7, 9.8, tx, duration=20.0)
+    assert ns == 2.6  # snapped past sentence end to start of next sentence
+    assert ne == 10.5  # snapped cleanly to exclamation mark end
+
+    # 4) Custom frame cover regeneration endpoint + synced_clips in meta_out
+    import backend.main as main_mod
+
+    monkeypatch.setattr(main_mod, "OUTPUT_DIR", tmp_path)
+    jid = "covjob1"
+    src = _create_synthetic_video(tmp_path / f"{jid}.mp4", duration=3.0)
+    (tmp_path / f"{jid}.json").write_text(
+        json.dumps({"job_id": jid, "status": "done", "short_title": "Кастом кадр", "aspect_ratio": "9:16", "duration": 3.0}),
+        encoding="utf-8",
+    )
+    client = TestClient(app)
+    r = client.post(
+        f"/api/jobs/{jid}/cover",
+        json={"frame_time": 1.4, "title": "Новый заголовок", "subtitle_font": "Impact", "subtitle_accent_color": "#FFE500"},
+    )
+    assert r.status_code == 200
+    assert (tmp_path / f"{jid}_cover.jpg").exists()
+
+    # Verify meta_out['synced_clips'] is populated on render
+    meta_out: dict = {}
+    out_mp4 = tmp_path / "synced_out.mp4"
+    render_short_video(
+        source_path=src,
+        clips=[RenderClipInput(start=0.0, end=2.2)],
+        output_path=out_mp4,
+        aspect_ratio="9:16",
+        crop_mode="crop",
+        burn_subtitles=False,
+        meta_out=meta_out,
+    )
+    assert len(meta_out.get("synced_clips", [])) >= 1
+    # Verify temporary .ffscript was cleaned up
+    assert not out_mp4.with_suffix(".ffscript").exists()

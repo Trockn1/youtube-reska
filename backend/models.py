@@ -368,6 +368,13 @@ class ExportZipRequest(BaseModel):
     archive_name: str = "clippulse_shorts"
 
 
+class RegenerateCoverRequest(BaseModel):
+    frame_time: float = Field(ge=0.0)
+    title: Optional[str] = None
+    subtitle_font: str = "Impact"
+    subtitle_accent_color: str = "#FFE500"
+
+
 class CacheStats(BaseModel):
     file_count: int
     total_bytes: int

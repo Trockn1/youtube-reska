@@ -3,6 +3,9 @@
   const STORAGE_MODEL = "clippulse_gemini_model";
   const STORAGE_COOKIES_BROWSER = "clippulse_cookies_browser";
   const STORAGE_PROXY = "clippulse_proxy_url";
+  const STORAGE_PREFS = "clippulse_studio_prefs_v1";
+  const SESSION_ACTIVE_JOB = "clippulse_active_job_id";
+  const SESSION_ACTIVE_BATCH = "clippulse_active_batch_ids";
   const DEFAULT_MODEL = "gemini-4-hydrogen";
   const LEGACY_PREFIXES = ["gemini-2.5", "gemini-2.0", "gemini-1.5", "gemini-1.0"];
 
@@ -57,6 +60,7 @@
     hasCookiesFile: false,
     whisperAvailable: false,
     historyItems: [],
+    shownOutputJob: null,
     pollTimer: null,
     activeJobId: null,
     batchPollTimer: null,
@@ -271,6 +275,7 @@
     musicFileSelect: $("musicFileSelect"),
     musicUploadInput: $("musicUploadInput"),
     uploadMusicBtn: $("uploadMusicBtn"),
+    deleteMusicBtn: $("deleteMusicBtn"),
     musicControlsRow: $("musicControlsRow"),
     musicVolReadout: $("musicVolReadout"),
     musicVolumeSlider: $("musicVolumeSlider"),
@@ -279,6 +284,7 @@
     watermarkFileSelect: $("watermarkFileSelect"),
     watermarkUploadInput: $("watermarkUploadInput"),
     uploadWatermarkBtn: $("uploadWatermarkBtn"),
+    deleteWatermarkBtn: $("deleteWatermarkBtn"),
     watermarkControlsRow: $("watermarkControlsRow"),
     watermarkPosGroup: $("watermarkPosGroup"),
     wmOpacityReadout: $("wmOpacityReadout"),
@@ -307,6 +313,7 @@
     outputExtrasRow: $("outputExtrasRow"),
     outputCoverThumb: $("outputCoverThumb"),
     downloadCoverLink: $("downloadCoverLink"),
+    captureCoverFrameBtn: $("captureCoverFrameBtn"),
     downloadSrtLink: $("downloadSrtLink"),
 
     historyCount: $("historyCount"),
@@ -413,6 +420,119 @@
 
   function getSavedProxy() {
     return (localStorage.getItem(STORAGE_PROXY) || "").trim();
+  }
+
+  function saveStudioPrefs() {
+    try {
+      const prefs = {
+        aspectRatio: state.aspectRatio,
+        cropMode: state.cropMode,
+        burnSubtitles: state.burnSubtitles,
+        subtitleStyle: state.subtitleStyle,
+        subtitlePosition: state.subtitlePosition,
+        subtitleScale: state.subtitleScale,
+        subtitleFont: state.subtitleFont,
+        subtitleAccentColor: state.subtitleAccentColor,
+        subtitleAnimation: state.subtitleAnimation,
+        removeSilence: state.removeSilence,
+        silenceThresholdDb: state.silenceThresholdDb,
+        minSilenceSec: state.minSilenceSec,
+        loudnorm: state.loudnorm,
+        musicFile: state.musicFile,
+        musicVolumeDb: state.musicVolumeDb,
+        musicDucking: state.musicDucking,
+        watermarkFile: state.watermarkFile,
+        watermarkPosition: state.watermarkPosition,
+        watermarkOpacity: state.watermarkOpacity,
+        encoderMode: state.encoderMode,
+        partialDownload: state.partialDownload,
+        audioCrossfade: state.audioCrossfade,
+        uniq: state.uniq,
+        targetDuration: els.targetDuration.value,
+        shortsCount: els.shortsCount.value,
+        nichePreset: els.nichePreset.value,
+        analysisMode: els.analysisMode.value,
+        autoRender: els.autoRenderToggle.checked,
+      };
+      localStorage.setItem(STORAGE_PREFS, JSON.stringify(prefs));
+    } catch (_) {}
+  }
+
+  function restoreStudioPrefs() {
+    try {
+      const raw = localStorage.getItem(STORAGE_PREFS);
+      if (!raw) return;
+      const p = JSON.parse(raw);
+      if (!p || typeof p !== "object") return;
+
+      if (p.aspectRatio) state.aspectRatio = p.aspectRatio;
+      if (p.cropMode) state.cropMode = p.cropMode;
+      if (typeof p.burnSubtitles === "boolean") state.burnSubtitles = p.burnSubtitles;
+      if (p.subtitleStyle) state.subtitleStyle = p.subtitleStyle;
+      if (p.subtitlePosition) state.subtitlePosition = p.subtitlePosition;
+      if (p.subtitleScale) state.subtitleScale = p.subtitleScale;
+      if (p.subtitleFont) state.subtitleFont = p.subtitleFont;
+      if (p.subtitleAccentColor) state.subtitleAccentColor = p.subtitleAccentColor;
+      if (typeof p.subtitleAnimation === "boolean") state.subtitleAnimation = p.subtitleAnimation;
+      if (typeof p.removeSilence === "boolean") state.removeSilence = p.removeSilence;
+      if (typeof p.silenceThresholdDb === "number") state.silenceThresholdDb = p.silenceThresholdDb;
+      if (typeof p.minSilenceSec === "number") state.minSilenceSec = p.minSilenceSec;
+      if (typeof p.loudnorm === "boolean") state.loudnorm = p.loudnorm;
+      if (typeof p.musicFile === "string") state.musicFile = p.musicFile;
+      if (typeof p.musicVolumeDb === "number") state.musicVolumeDb = p.musicVolumeDb;
+      if (typeof p.musicDucking === "boolean") state.musicDucking = p.musicDucking;
+      if (typeof p.watermarkFile === "string") state.watermarkFile = p.watermarkFile;
+      if (p.watermarkPosition) state.watermarkPosition = p.watermarkPosition;
+      if (typeof p.watermarkOpacity === "number") state.watermarkOpacity = p.watermarkOpacity;
+      if (p.encoderMode) state.encoderMode = p.encoderMode;
+      if (typeof p.partialDownload === "boolean") state.partialDownload = p.partialDownload;
+      if (typeof p.audioCrossfade === "boolean") state.audioCrossfade = p.audioCrossfade;
+      if (p.uniq && typeof p.uniq === "object") state.uniq = { ...state.uniq, ...p.uniq };
+
+      // Sync DOM controls
+      if (p.targetDuration) els.targetDuration.value = p.targetDuration;
+      if (p.shortsCount) els.shortsCount.value = p.shortsCount;
+      if (p.nichePreset) {
+        els.nichePreset.value = p.nichePreset;
+        els.customPromptRow.classList.toggle("hidden", p.nichePreset !== "custom");
+      }
+      if (p.analysisMode) els.analysisMode.value = p.analysisMode;
+      if (typeof p.autoRender === "boolean") {
+        els.autoRenderToggle.checked = p.autoRender;
+        syncAnalyzeBtnLabel();
+      }
+
+      els.aspectRatioGroup.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.value === state.aspectRatio));
+      els.cropModeGroup.classList.toggle("hidden", state.aspectRatio !== "9:16");
+      els.cropModeButtons.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.value === state.cropMode));
+      els.burnSubtitlesToggle.checked = state.burnSubtitles;
+      els.subtitleOptionsBox.classList.toggle("hidden", !state.burnSubtitles);
+      els.subtitleStyleGroup.querySelectorAll(".chip-btn").forEach((b) => b.classList.toggle("active", b.dataset.value === state.subtitleStyle));
+      els.subtitleFontSelect.value = state.subtitleFont;
+      els.subtitleAccentGroup.querySelectorAll(".swatch-btn").forEach((b) => b.classList.toggle("active", b.dataset.color === state.subtitleAccentColor));
+      els.subtitlePosGroup.querySelectorAll(".chip-btn").forEach((b) => b.classList.toggle("active", b.dataset.value === state.subtitlePosition));
+      els.subtitleScaleGroup.querySelectorAll(".chip-btn").forEach((b) => b.classList.toggle("active", b.dataset.value === state.subtitleScale));
+      els.subtitleAnimCheck.checked = state.subtitleAnimation;
+
+      els.removeSilenceToggle.checked = state.removeSilence;
+      els.silenceOptionsBox.classList.toggle("hidden", !state.removeSilence);
+      els.silencePresetGroup.querySelectorAll(".chip-btn").forEach((b) => {
+        b.classList.toggle("active", Math.abs(parseFloat(b.dataset.sec) - state.minSilenceSec) < 0.05);
+      });
+
+      els.loudnormCheck.checked = state.loudnorm;
+      els.musicVolumeSlider.value = String(state.musicVolumeDb);
+      els.musicVolReadout.textContent = `${state.musicVolumeDb} дБ`;
+      els.musicDuckingCheck.checked = state.musicDucking;
+      els.watermarkPosGroup.querySelectorAll(".chip-btn").forEach((b) => b.classList.toggle("active", b.dataset.pos === state.watermarkPosition));
+      const wmPct = Math.round(state.watermarkOpacity * 100);
+      els.wmOpacitySlider.value = String(wmPct);
+      els.wmOpacityReadout.textContent = `${wmPct}%`;
+      els.partialDownloadCheck.checked = state.partialDownload;
+      els.audioCrossfadeCheck.checked = state.audioCrossfade;
+      els.gpuAutoCheck.checked = state.encoderMode === "auto";
+      syncUniqUI();
+    } catch (_) {}
   }
 
   function saveCurrentPackState() {
@@ -1673,7 +1793,13 @@
     }
   }
 
-  els.autoRenderToggle.addEventListener("change", syncAnalyzeBtnLabel);
+  els.autoRenderToggle.addEventListener("change", () => {
+    syncAnalyzeBtnLabel();
+    saveStudioPrefs();
+  });
+  [els.targetDuration, els.shortsCount, els.analysisMode].forEach((sel) => {
+    sel.addEventListener("change", saveStudioPrefs);
+  });
 
   els.sourceModeTabs.addEventListener("click", (e) => {
     const btn = e.target.closest(".source-tab");
@@ -1694,6 +1820,7 @@
 
   els.nichePreset.addEventListener("change", () => {
     els.customPromptRow.classList.toggle("hidden", els.nichePreset.value !== "custom");
+    saveStudioPrefs();
   });
 
   els.analyzeForm.addEventListener("submit", async (e) => {
@@ -1848,6 +1975,7 @@
     els.aspectRatioGroup.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
     els.cropModeGroup.classList.toggle("hidden", state.aspectRatio !== "9:16");
     updateLivePreview();
+    saveStudioPrefs();
   });
 
   els.cropModeButtons.addEventListener("click", (e) => {
@@ -1856,12 +1984,14 @@
     state.cropMode = btn.dataset.value;
     els.cropModeButtons.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
     updateLivePreview();
+    saveStudioPrefs();
   });
 
   els.burnSubtitlesToggle.addEventListener("change", () => {
     state.burnSubtitles = els.burnSubtitlesToggle.checked;
     els.subtitleOptionsBox.classList.toggle("hidden", !state.burnSubtitles);
     updateLivePreview();
+    saveStudioPrefs();
   });
 
   els.subtitleStyleGroup.addEventListener("click", (e) => {
@@ -1869,17 +1999,18 @@
     if (!btn) return;
     state.subtitleStyle = btn.dataset.value;
     els.subtitleStyleGroup.querySelectorAll(".chip-btn").forEach((b) => b.classList.toggle("active", b === btn));
-    // Auto-select punchy Impact + Neon Green when clicking Hormozi for instant wow look
     if (state.subtitleStyle === "hormozi" && state.subtitleFont === "Arial") {
       state.subtitleFont = "Impact";
       els.subtitleFontSelect.value = "Impact";
     }
     updateLivePreview();
+    saveStudioPrefs();
   });
 
   els.subtitleFontSelect.addEventListener("change", () => {
     state.subtitleFont = els.subtitleFontSelect.value || "Arial";
     updateLivePreview();
+    saveStudioPrefs();
   });
 
   els.subtitleAccentGroup.addEventListener("click", (e) => {
@@ -1888,6 +2019,7 @@
     state.subtitleAccentColor = btn.dataset.color || "#FFE500";
     els.subtitleAccentGroup.querySelectorAll(".swatch-btn").forEach((b) => b.classList.toggle("active", b === btn));
     updateLivePreview();
+    saveStudioPrefs();
   });
 
   els.subtitlePosGroup.addEventListener("click", (e) => {
@@ -1896,6 +2028,7 @@
     state.subtitlePosition = btn.dataset.value;
     els.subtitlePosGroup.querySelectorAll(".chip-btn").forEach((b) => b.classList.toggle("active", b === btn));
     updateLivePreview();
+    saveStudioPrefs();
   });
 
   els.subtitleScaleGroup.addEventListener("click", (e) => {
@@ -1904,16 +2037,19 @@
     state.subtitleScale = btn.dataset.value;
     els.subtitleScaleGroup.querySelectorAll(".chip-btn").forEach((b) => b.classList.toggle("active", b === btn));
     updateLivePreview();
+    saveStudioPrefs();
   });
 
   els.subtitleAnimCheck.addEventListener("change", () => {
     state.subtitleAnimation = els.subtitleAnimCheck.checked;
     updateLivePreview();
+    saveStudioPrefs();
   });
 
   els.removeSilenceToggle.addEventListener("change", () => {
     state.removeSilence = els.removeSilenceToggle.checked;
     els.silenceOptionsBox.classList.toggle("hidden", !state.removeSilence);
+    saveStudioPrefs();
   });
 
   els.silencePresetGroup.addEventListener("click", (e) => {
@@ -1922,18 +2058,22 @@
     state.minSilenceSec = parseFloat(btn.dataset.sec) || 0.55;
     state.silenceThresholdDb = parseFloat(btn.dataset.db) || -32.0;
     els.silencePresetGroup.querySelectorAll(".chip-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    saveStudioPrefs();
   });
 
   els.partialDownloadCheck.addEventListener("change", () => {
     state.partialDownload = els.partialDownloadCheck.checked;
+    saveStudioPrefs();
   });
 
   els.audioCrossfadeCheck.addEventListener("change", () => {
     state.audioCrossfade = els.audioCrossfadeCheck.checked;
+    saveStudioPrefs();
   });
 
   els.gpuAutoCheck.addEventListener("change", () => {
     state.encoderMode = els.gpuAutoCheck.checked ? "auto" : "cpu";
+    saveStudioPrefs();
   });
 
   // ===== Music & Watermark Assets =====
@@ -1947,6 +2087,9 @@
       els.musicFileSelect.appendChild(opt);
     });
     if (musicFiles.includes(prevM)) els.musicFileSelect.value = prevM;
+    else state.musicFile = "";
+    els.musicControlsRow.classList.toggle("hidden", !els.musicFileSelect.value);
+    els.deleteMusicBtn.classList.toggle("hidden", !els.musicFileSelect.value);
 
     const prevW = els.watermarkFileSelect.value || state.watermarkFile;
     els.watermarkFileSelect.innerHTML = '<option value="">Без логотипа</option>';
@@ -1957,6 +2100,9 @@
       els.watermarkFileSelect.appendChild(opt);
     });
     if (wmFiles.includes(prevW)) els.watermarkFileSelect.value = prevW;
+    else state.watermarkFile = "";
+    els.watermarkControlsRow.classList.toggle("hidden", !els.watermarkFileSelect.value);
+    els.deleteWatermarkBtn.classList.toggle("hidden", !els.watermarkFileSelect.value);
   }
 
   els.uploadMusicBtn.addEventListener("click", () => els.musicUploadInput.click());
@@ -1983,19 +2129,36 @@
   els.musicFileSelect.addEventListener("change", () => {
     state.musicFile = els.musicFileSelect.value;
     els.musicControlsRow.classList.toggle("hidden", !state.musicFile);
+    els.deleteMusicBtn.classList.toggle("hidden", !state.musicFile);
+    saveStudioPrefs();
+  });
+
+  els.deleteMusicBtn.addEventListener("click", async () => {
+    const name = els.musicFileSelect.value;
+    if (!name) return;
+    const resp = await fetch(`/api/assets/music/${encodeURIComponent(name)}`, { method: "DELETE" });
+    if (resp.ok) {
+      const data = await resp.json();
+      state.musicFile = "";
+      populateAssetSelects(data.music || [], [...els.watermarkFileSelect.options].map((o) => o.value).filter(Boolean));
+      saveStudioPrefs();
+    }
   });
 
   els.musicVolumeSlider.addEventListener("input", () => {
     state.musicVolumeDb = parseFloat(els.musicVolumeSlider.value) || -22;
     els.musicVolReadout.textContent = `${state.musicVolumeDb} дБ`;
+    saveStudioPrefs();
   });
 
   els.musicDuckingCheck.addEventListener("change", () => {
     state.musicDucking = els.musicDuckingCheck.checked;
+    saveStudioPrefs();
   });
 
   els.loudnormCheck.addEventListener("change", () => {
     state.loudnorm = els.loudnormCheck.checked;
+    saveStudioPrefs();
   });
 
   els.uploadWatermarkBtn.addEventListener("click", () => els.watermarkUploadInput.click());
@@ -2023,7 +2186,22 @@
   els.watermarkFileSelect.addEventListener("change", () => {
     state.watermarkFile = els.watermarkFileSelect.value;
     els.watermarkControlsRow.classList.toggle("hidden", !state.watermarkFile);
+    els.deleteWatermarkBtn.classList.toggle("hidden", !state.watermarkFile);
     updateLivePreview();
+    saveStudioPrefs();
+  });
+
+  els.deleteWatermarkBtn.addEventListener("click", async () => {
+    const name = els.watermarkFileSelect.value;
+    if (!name) return;
+    const resp = await fetch(`/api/assets/watermark/${encodeURIComponent(name)}`, { method: "DELETE" });
+    if (resp.ok) {
+      const data = await resp.json();
+      state.watermarkFile = "";
+      populateAssetSelects([...els.musicFileSelect.options].map((o) => o.value).filter(Boolean), data.watermarks || []);
+      updateLivePreview();
+      saveStudioPrefs();
+    }
   });
 
   els.watermarkPosGroup.addEventListener("click", (e) => {
@@ -2032,6 +2210,7 @@
     state.watermarkPosition = btn.dataset.pos || "top_right";
     els.watermarkPosGroup.querySelectorAll(".chip-btn").forEach((b) => b.classList.toggle("active", b === btn));
     updateLivePreview();
+    saveStudioPrefs();
   });
 
   els.wmOpacitySlider.addEventListener("input", () => {
@@ -2039,6 +2218,7 @@
     state.watermarkOpacity = pct / 100;
     els.wmOpacityReadout.textContent = `${pct}%`;
     updateLivePreview();
+    saveStudioPrefs();
   });
 
   function syncUniqUI() {
@@ -2066,6 +2246,7 @@
 
     if (state.analysis) updateDurationMeter();
     updateLivePreview();
+    saveStudioPrefs();
   }
 
   els.uniqPresetGroup.addEventListener("click", (e) => {
@@ -2246,6 +2427,7 @@
 
   function pollJob(jobId) {
     if (state.pollTimer) clearInterval(state.pollTimer);
+    try { sessionStorage.setItem(SESSION_ACTIVE_JOB, jobId); } catch (_) {}
 
     const check = async () => {
       try {
@@ -2253,6 +2435,7 @@
         if (!resp.ok) throw new Error("Не удалось получить статус задачи.");
         const job = await resp.json();
 
+        els.renderProgressBox.classList.remove("hidden");
         els.renderStageText.textContent = job.stage || "Обработка...";
         els.renderPercentText.textContent = `${job.progress || 0}%`;
         els.renderProgressFill.style.width = `${job.progress || 0}%`;
@@ -2260,6 +2443,7 @@
         if (job.status === "done") {
           clearInterval(state.pollTimer);
           state.pollTimer = null;
+          try { sessionStorage.removeItem(SESSION_ACTIVE_JOB); } catch (_) {}
           showRenderedVideo(job);
           loadHistory();
           refreshCacheStats();
@@ -2267,6 +2451,7 @@
         } else if (job.status === "error") {
           clearInterval(state.pollTimer);
           state.pollTimer = null;
+          try { sessionStorage.removeItem(SESSION_ACTIVE_JOB); } catch (_) {}
           els.renderProgressBox.classList.add("hidden");
           showError(els.renderError, job.error || "Ошибка при сборке видео.");
           updateDurationMeter();
@@ -2274,6 +2459,7 @@
       } catch (err) {
         clearInterval(state.pollTimer);
         state.pollTimer = null;
+        try { sessionStorage.removeItem(SESSION_ACTIVE_JOB); } catch (_) {}
         showError(els.renderError, err.message);
         updateDurationMeter();
       }
@@ -2454,6 +2640,7 @@
   }
 
   function showRenderedVideo(job) {
+    state.shownOutputJob = job;
     els.renderProgressBox.classList.add("hidden");
     els.outputPreviewBox.classList.remove("hidden");
 
@@ -2492,6 +2679,41 @@
       els.downloadSrtLink.href = `${job.srt_url}?download=1`;
     }
   }
+
+  els.captureCoverFrameBtn.addEventListener("click", async () => {
+    const job = state.shownOutputJob;
+    if (!job || !job.job_id) return;
+    const frameTime = Math.max(0, Number(els.outputVideo.currentTime) || 0.5);
+    const oldTxt = els.captureCoverFrameBtn.textContent;
+    els.captureCoverFrameBtn.disabled = true;
+    els.captureCoverFrameBtn.textContent = "Обновляем обложку...";
+    try {
+      const resp = await fetch(`/api/jobs/${job.job_id}/cover`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          frame_time: frameTime,
+          title: job.short_title || els.shortTitleInput.value.trim(),
+          subtitle_font: state.subtitleFont,
+          subtitle_accent_color: state.subtitleAccentColor,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || "Не удалось обновить обложку.");
+      job.cover_url = data.cover_url;
+      els.outputExtrasRow.classList.remove("hidden");
+      els.outputCoverThumb.classList.remove("hidden");
+      els.downloadCoverLink.classList.remove("hidden");
+      els.outputCoverThumb.src = `${data.cover_url}?t=${Date.now()}`;
+      els.downloadCoverLink.href = `${data.cover_url}?download=1`;
+      loadHistory();
+    } catch (err) {
+      showError(els.renderError, err.message);
+    } finally {
+      els.captureCoverFrameBtn.disabled = false;
+      els.captureCoverFrameBtn.textContent = oldTxt;
+    }
+  });
 
   els.renderBtn.addEventListener("click", startRender);
   els.batchRenderBtn.addEventListener("click", startBatchRender);
@@ -2732,6 +2954,7 @@
 
   // ===== Init =====
   async function init() {
+    restoreStudioPrefs();
     refreshAiStatusPill();
     try {
       const resp = await fetch("/api/health");
@@ -2752,6 +2975,22 @@
       }
     } catch (_) {}
     loadHistory();
+    // Reconnect to any in-progress single render job after page reload
+    try {
+      const pendingId = sessionStorage.getItem(SESSION_ACTIVE_JOB);
+      if (pendingId) {
+        const r = await fetch(`/api/jobs/${pendingId}`);
+        if (r.ok) {
+          const j = await r.json();
+          if (j.status === "queued" || j.status === "downloading" || j.status === "rendering") {
+            els.workspace.classList.remove("hidden");
+            pollJob(pendingId);
+          } else {
+            sessionStorage.removeItem(SESSION_ACTIVE_JOB);
+          }
+        }
+      }
+    } catch (_) {}
   }
 
   init();

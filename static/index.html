@@ -636,6 +636,7 @@
                 </select>
                 <input id="musicUploadInput" type="file" accept=".mp3,.wav,.m4a,.aac,.ogg,.flac,audio/*" class="hidden" />
                 <button id="uploadMusicBtn" type="button" class="btn btn-sm btn-secondary">+ MP3</button>
+                <button id="deleteMusicBtn" type="button" class="mini-btn danger hidden" title="Удалить выбранный трек">×</button>
               </div>
               <div id="musicControlsRow" class="music-controls hidden">
                 <label class="slider-row">
@@ -664,6 +665,7 @@
                 </select>
                 <input id="watermarkUploadInput" type="file" accept=".png,.webp,image/png,image/webp" class="hidden" />
                 <button id="uploadWatermarkBtn" type="button" class="btn btn-sm btn-secondary">+ PNG</button>
+                <button id="deleteWatermarkBtn" type="button" class="mini-btn danger hidden" title="Удалить выбранный логотип">×</button>
               </div>
               <div id="watermarkControlsRow" class="watermark-controls hidden">
                 <div class="chip-group chip-group-4" id="watermarkPosGroup">
@@ -752,6 +754,7 @@
                 <img id="outputCoverThumb" class="output-cover-thumb hidden" src="" alt="Обложка шортса" />
                 <div class="output-extras-btns">
                   <a id="downloadCoverLink" class="btn btn-sm btn-secondary hidden" href="#" download>🖼️ Скачать обложку JPG</a>
+                  <button id="captureCoverFrameBtn" type="button" class="btn btn-sm btn-ghost" title="Поставьте видео на паузу на лучшем кадре и нажмите">📸 Обложка из текущего кадра</button>
                   <a id="downloadSrtLink" class="btn btn-sm btn-ghost hidden" href="#" download>📄 Скачать .SRT</a>
                 </div>
               </div>

@@ -70,7 +70,7 @@ def _detect_faces_yunet(detector, frame_bgr, proc_w: int, proc_h: int) -> list[t
     for row in faces:
         x, y, w, h = float(row[0]), float(row[1]), float(row[2]), float(row[3])
         score = float(row[14]) if len(row) > 14 else 0.7
-        if w <= 2 or h <= 2 or score < 0.52:
+        if w <= 2 or h <= 2 or score < 0.50:
             continue
         cx = max(0.0, min(1.0, (x + w * 0.5) / proc_w))
         cy = max(0.0, min(1.0, (y + h * 0.5) / proc_h))
@@ -78,177 +78,291 @@ def _detect_faces_yunet(detector, frame_bgr, proc_w: int, proc_h: int) -> list[t
     return results
 
 
-def _smooth_trajectory(raw_points: list[tuple[float, float]], alpha: float = 0.34, deadzone: float = 0.032) -> list[tuple[float, float]]:
-    """EMA smoothing with deadzone hysteresis so camera pans smoothly without micro-jitter."""
+def _is_scene_cut(prev_small_gray, cur_small_gray, threshold: float = 34.0) -> bool:
+    """Fast L1 frame-difference detector to snap instantly on camera angle switches."""
+    if prev_small_gray is None or cur_small_gray is None:
+        return False
+    import numpy as np
+
+    diff = float(np.mean(np.abs(cur_small_gray.astype(np.float32) - prev_small_gray.astype(np.float32))))
+    return diff >= threshold
+
+
+def _smooth_trajectory_with_cuts(
+    raw_points: list[tuple[float, float, bool]],
+    alpha: float = 0.36,
+    deadzone: float = 0.03,
+) -> list[tuple[float, float]]:
+    """
+    EMA smoothing with deadzone hysteresis AND instant snap on detected camera scene cuts,
+    so podcast angle switches snap cleanly instead of drifting slowly across the screen.
+    """
     if not raw_points:
         return [(0.0, 0.5)]
     smoothed: list[tuple[float, float]] = []
     cur = raw_points[0][1]
     smoothed.append((raw_points[0][0], round(cur, 4)))
 
-    for t_rel, target_x in raw_points[1:]:
-        if abs(target_x - cur) >= deadzone:
+    for t_rel, target_x, is_cut in raw_points[1:]:
+        if is_cut:
+            # Insert a crisp hold right before the cut, then snap immediately to new speaker
+            if t_rel - smoothed[-1][0] > 0.08:
+                smoothed.append((round(t_rel - 0.04, 2), round(cur, 4)))
+            cur = target_x
+        elif abs(target_x - cur) >= deadzone:
             cur = cur + alpha * (target_x - cur)
-        smoothed.append((t_rel, round(cur, 4)))
+        smoothed.append((round(t_rel, 2), round(cur, 4)))
 
     return smoothed
 
 
-def _compress_keyframes(points: list[tuple[float, float]], max_points: int = 18) -> list[tuple[float, float]]:
-    """Keep representative control points so FFmpeg crop expression stays compact and fast."""
+def _compress_keyframes(points: list[tuple[float, float]], max_points: int = 20) -> list[tuple[float, float]]:
+    """Keep representative control points while preserving sharp scene-cut jumps."""
     if len(points) <= 1:
         return points or [(0.0, 0.5)]
 
     xs = [p[1] for p in points]
-    if max(xs) - min(xs) < 0.035:
+    if max(xs) - min(xs) < 0.032:
         med = round(statistics.median(xs), 4)
         return [(0.0, med)]
 
     if len(points) <= max_points:
-        return points
+        out: list[tuple[float, float]] = []
+        for t, x in points:
+            if not out or t > out[-1][0] + 0.02:
+                out.append((round(t, 2), round(x, 4)))
+        return out
 
-    step = (len(points) - 1) / (max_points - 1)
-    sampled = [points[int(round(i * step))] for i in range(max_points)]
-    # Deduplicate identical timestamps
-    out: list[tuple[float, float]] = []
-    for t, x in sampled:
-        if not out or t > out[-1][0] + 0.05:
+    # Prioritize points with largest x-change (scene cuts & speaker shifts)
+    important = {0, len(points) - 1}
+    deltas = []
+    for i in range(1, len(points) - 1):
+        d = abs(points[i][1] - points[i - 1][1]) + abs(points[i + 1][1] - points[i][1])
+        deltas.append((d, i))
+    deltas.sort(reverse=True)
+    for _, idx in deltas[: max_points - 2]:
+        important.add(idx)
+
+    chosen = [points[i] for i in sorted(important)]
+    out = []
+    for t, x in chosen:
+        if not out or t > out[-1][0] + 0.02:
             out.append((round(t, 2), round(x, 4)))
     return out
+
+
+def detect_best_face_score_in_frame(frame_bgr) -> float:
+    """Return face prominence bonus (0.0 .. 1.0) for cover thumbnail selection."""
+    try:
+        import cv2
+    except Exception:
+        return 0.0
+    model_path = _resolve_yunet_path()
+    if model_path is None or not hasattr(cv2, "FaceDetectorYN"):
+        return 0.0
+    try:
+        h, w = frame_bgr.shape[:2]
+        proc_w = min(360, max(160, w))
+        proc_h = max(90, int(round(h * (proc_w / max(1, w)))))
+        det = cv2.FaceDetectorYN.create(str(model_path), "", (proc_w, proc_h), score_threshold=0.55)
+        faces = _detect_faces_yunet(det, frame_bgr, proc_w, proc_h)
+        if not faces:
+            return 0.0
+        best = max(faces, key=lambda f: f[2] * f[3] * f[4])
+        cx, cy, fw, fh, sc = best
+        center_bonus = 1.0 - min(0.5, abs(cx - 0.5))
+        size_bonus = min(1.0, (fw * fh) * 18.0)
+        return round(min(1.0, sc * center_bonus * (0.45 + 0.55 * size_bonus)), 3)
+    except Exception:
+        return 0.0
+
+
+def analyze_clips_face_tracks(
+    clip_sources: list[tuple[Path, float, float]],
+    sample_fps: float = 2.4,
+) -> list[dict]:
+    """
+    Batch-analyze face tracks for multiple clip intervals while reusing a single
+    cv2.VideoCapture and YuNet detector per media file (much faster with Jump-Cut!).
+    """
+    results: list[dict] = [{} for _ in clip_sources]
+    by_path: dict[Path, list[tuple[int, float, float]]] = {}
+    for idx, (path, s, e) in enumerate(clip_sources):
+        by_path.setdefault(path, []).append((idx, s, e))
+
+    for media_path, items in by_path.items():
+        cap = None
+        detector = None
+        src_w, src_h = 1920, 1080
+        proc_w, proc_h = 480, 270
+        try:
+            import cv2
+
+            model_path = _resolve_yunet_path()
+            cap = cv2.VideoCapture(str(media_path))
+            if cap.isOpened():
+                src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1920)
+                src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 1080)
+                if model_path is not None and hasattr(cv2, "FaceDetectorYN"):
+                    proc_w = min(480, max(160, src_w))
+                    proc_h = max(90, int(round(src_h * (proc_w / max(1, src_w)))))
+                    detector = cv2.FaceDetectorYN.create(
+                        str(model_path),
+                        "",
+                        (proc_w, proc_h),
+                        score_threshold=0.50,
+                        nms_threshold=0.3,
+                        top_k=10,
+                    )
+
+            for idx, start, end in items:
+                results[idx] = _analyze_single_clip_with_open_cap(
+                    cap=cap,
+                    detector=detector,
+                    src_w=src_w,
+                    src_h=src_h,
+                    proc_w=proc_w,
+                    proc_h=proc_h,
+                    start=start,
+                    end=end,
+                    sample_fps=sample_fps,
+                )
+        except Exception:
+            for idx, _, _ in items:
+                results[idx] = {
+                    "src_w": src_w,
+                    "src_h": src_h,
+                    "keyframes": [(0.0, 0.5)],
+                    "left_center": (0.25, 0.42),
+                    "right_center": (0.75, 0.42),
+                    "faces_found": 0,
+                }
+        finally:
+            if cap is not None:
+                cap.release()
+
+    return results
+
+
+def _analyze_single_clip_with_open_cap(
+    cap,
+    detector,
+    src_w: int,
+    src_h: int,
+    proc_w: int,
+    proc_h: int,
+    start: float,
+    end: float,
+    sample_fps: float = 2.4,
+) -> dict:
+    default_result = {
+        "src_w": src_w,
+        "src_h": src_h,
+        "keyframes": [(0.0, 0.5)],
+        "left_center": (0.25, 0.42),
+        "right_center": (0.75, 0.42),
+        "faces_found": 0,
+    }
+    if cap is None or detector is None or not cap.isOpened():
+        return default_result
+
+    import cv2
+
+    dur = max(0.3, float(end) - float(start))
+    num_samples = max(2, min(50, int(round(dur * sample_fps)) + 1))
+
+    raw_track: list[tuple[float, float, bool]] = []
+    left_xs: list[float] = []
+    left_ys: list[float] = []
+    right_xs: list[float] = []
+    right_ys: list[float] = []
+
+    prev_x = 0.5
+    prev_gray = None
+    missed = 0
+    faces_found = 0
+
+    for i in range(num_samples):
+        t_rel = (i / max(1, num_samples - 1)) * dur if num_samples > 1 else 0.0
+        abs_ms = max(0.0, (start + t_rel) * 1000.0)
+        cap.set(cv2.CAP_PROP_POS_MSEC, abs_ms)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            continue
+
+        tiny_gray = cv2.cvtColor(cv2.resize(frame, (64, 36)), cv2.COLOR_BGR2GRAY)
+        cut_detected = _is_scene_cut(prev_gray, tiny_gray)
+        prev_gray = tiny_gray
+
+        faces = _detect_faces_yunet(detector, frame, proc_w, proc_h)
+        if faces:
+            faces_found += 1
+            missed = 0
+            for cx, cy, fw, fh, sc in faces:
+                if cx < 0.48:
+                    left_xs.append(cx)
+                    left_ys.append(cy)
+                elif cx > 0.52:
+                    right_xs.append(cx)
+                    right_ys.append(cy)
+
+            def _face_rank(f: tuple[float, float, float, float, float]) -> float:
+                cx, cy, fw, fh, sc = f
+                area = fw * fh
+                # On a fresh scene cut, ignore old prev_x continuity and pick the most prominent face
+                if cut_detected:
+                    center_bias = 1.0 - min(0.35, abs(cx - 0.5))
+                    return area * (0.5 + sc) * (0.8 + 0.2 * center_bias)
+                dist_pen = 1.0 - min(0.55, abs(cx - prev_x))
+                return area * (0.5 + sc) * (0.65 + 0.35 * dist_pen)
+
+            best = max(faces, key=_face_rank)
+            prev_x = best[0]
+            raw_track.append((round(t_rel, 2), prev_x, cut_detected))
+        else:
+            missed += 1
+            if cut_detected:
+                prev_x = 0.5
+            elif missed > 4:
+                prev_x = prev_x + 0.15 * (0.5 - prev_x)
+            raw_track.append((round(t_rel, 2), prev_x, cut_detected))
+
+    if not raw_track:
+        return default_result
+
+    smoothed = _smooth_trajectory_with_cuts(raw_track)
+    keyframes = _compress_keyframes(smoothed, max_points=20)
+
+    left_center = (
+        round(max(0.15, min(0.45, statistics.median(left_xs))), 4) if left_xs else 0.25,
+        round(max(0.25, min(0.65, statistics.median(left_ys))), 4) if left_ys else 0.42,
+    )
+    right_center = (
+        round(max(0.55, min(0.85, statistics.median(right_xs))), 4) if right_xs else 0.75,
+        round(max(0.25, min(0.65, statistics.median(right_ys))), 4) if right_ys else 0.42,
+    )
+
+    return {
+        "src_w": src_w,
+        "src_h": src_h,
+        "keyframes": keyframes,
+        "left_center": left_center,
+        "right_center": right_center,
+        "faces_found": faces_found,
+    }
 
 
 def analyze_clip_face_track(
     media_path: Path,
     start: float,
     end: float,
-    sample_fps: float = 2.5,
+    sample_fps: float = 2.4,
 ) -> dict:
-    """
-    Sample frames across [start, end] and compute:
-      - keyframes: [(t_rel, cx_norm), ...] for Smart Auto-Reframe
-      - left_center / right_center: (cx, cy) for 2-speaker Split-Screen
-      - src_w, src_h, faces_found
-    """
-    default_result = {
-        "src_w": 1920,
-        "src_h": 1080,
-        "keyframes": [(0.0, 0.5)],
-        "left_center": (0.25, 0.42),
-        "right_center": (0.75, 0.42),
-        "faces_found": 0,
-    }
-
-    dur = max(0.3, float(end) - float(start))
-    try:
-        import cv2
-    except Exception:
-        return default_result
-
-    model_path = _resolve_yunet_path()
-    cap = cv2.VideoCapture(str(media_path))
-    if not cap.isOpened():
-        return default_result
-
-    try:
-        src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1920)
-        src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 1080)
-        default_result["src_w"] = src_w
-        default_result["src_h"] = src_h
-
-        if model_path is None or not hasattr(cv2, "FaceDetectorYN"):
-            return default_result
-
-        proc_w = min(480, max(160, src_w))
-        proc_h = max(90, int(round(src_h * (proc_w / max(1, src_w)))))
-        detector = cv2.FaceDetectorYN.create(
-            str(model_path),
-            "",
-            (proc_w, proc_h),
-            score_threshold=0.52,
-            nms_threshold=0.3,
-            top_k=10,
-        )
-
-        num_samples = max(2, min(55, int(round(dur * sample_fps)) + 1))
-        raw_track: list[tuple[float, float]] = []
-        left_xs: list[float] = []
-        left_ys: list[float] = []
-        right_xs: list[float] = []
-        right_ys: list[float] = []
-
-        prev_x = 0.5
-        missed = 0
-        faces_found = 0
-
-        for i in range(num_samples):
-            t_rel = (i / max(1, num_samples - 1)) * dur if num_samples > 1 else 0.0
-            abs_ms = max(0.0, (start + t_rel) * 1000.0)
-            cap.set(cv2.CAP_PROP_POS_MSEC, abs_ms)
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                continue
-
-            faces = _detect_faces_yunet(detector, frame, proc_w, proc_h)
-            if faces:
-                faces_found += 1
-                missed = 0
-                # Record left / right speaker candidates for split-screen
-                for cx, cy, fw, fh, sc in faces:
-                    if cx < 0.48:
-                        left_xs.append(cx)
-                        left_ys.append(cy)
-                    elif cx > 0.52:
-                        right_xs.append(cx)
-                        right_ys.append(cy)
-
-                # Choose primary speaker: prioritize large prominent face + continuity with prev_x
-                def _face_rank(f: tuple[float, float, float, float, float]) -> float:
-                    cx, _, fw, fh, sc = f
-                    area = fw * fh
-                    dist_pen = 1.0 - min(0.55, abs(cx - prev_x))
-                    return area * (0.5 + sc) * (0.65 + 0.35 * dist_pen)
-
-                best = max(faces, key=_face_rank)
-                prev_x = best[0]
-                raw_track.append((round(t_rel, 2), prev_x))
-            else:
-                missed += 1
-                if missed > 4:
-                    prev_x = prev_x + 0.15 * (0.5 - prev_x)
-                raw_track.append((round(t_rel, 2), prev_x))
-
-        if not raw_track:
-            return default_result
-
-        smoothed = _smooth_trajectory(raw_track)
-        keyframes = _compress_keyframes(smoothed, max_points=18)
-
-        left_center = (
-            round(max(0.15, min(0.45, statistics.median(left_xs))), 4) if left_xs else 0.25,
-            round(max(0.25, min(0.65, statistics.median(left_ys))), 4) if left_ys else 0.42,
-        )
-        right_center = (
-            round(max(0.55, min(0.85, statistics.median(right_xs))), 4) if right_xs else 0.75,
-            round(max(0.25, min(0.65, statistics.median(right_ys))), 4) if right_ys else 0.42,
-        )
-
-        return {
-            "src_w": src_w,
-            "src_h": src_h,
-            "keyframes": keyframes,
-            "left_center": left_center,
-            "right_center": right_center,
-            "faces_found": faces_found,
-        }
-    finally:
-        cap.release()
+    return analyze_clips_face_tracks([(media_path, start, end)], sample_fps=sample_fps)[0]
 
 
 def build_smart_crop_x_expr(keyframes: list[tuple[float, float]]) -> str:
-    """
-    Build a piecewise-linear FFmpeg crop x expression for `crop=1080:1920:x='<expr>':y=0`.
-    Evaluates smoothly per frame using `t`, clamped to `[0, iw-ow]`.
-    """
+    """Build piecewise-linear FFmpeg crop x expression for `crop=1080:1920:x='<expr>':y=0`."""
     if not keyframes:
         return "(iw-ow)/2"
 
@@ -256,7 +370,6 @@ def build_smart_crop_x_expr(keyframes: list[tuple[float, float]]) -> str:
         cx = max(0.0, min(1.0, float(keyframes[0][1])))
         return f"clip({cx:.4f}*iw-ow/2,0,iw-ow)"
 
-    # Build right-to-left nested if(lt(t, t_{i+1}), lerp(x_i, x_{i+1}), ...)
     last_x = max(0.0, min(1.0, float(keyframes[-1][1])))
     expr = f"{last_x:.4f}"
 
@@ -282,10 +395,6 @@ def build_split_screen_filter(
     right_center: tuple[float, float] = (0.75, 0.42),
     uid: str = "0",
 ) -> str:
-    """
-    Build a 2-speaker vertical Split-Screen filtergraph (top: left speaker, bottom: right speaker)
-    yielding a 1080x1920 frame with a crisp dark divider line.
-    """
     lx = max(0.12, min(0.46, float(left_center[0])))
     ly = max(0.22, min(0.68, float(left_center[1])))
     rx = max(0.54, min(0.88, float(right_center[0])))
