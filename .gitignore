@@ -1,0 +1,13 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+
+# Runtime media cache & rendered videos
+data/
+
+# OS
+.DS_Store
+Thumbs.db

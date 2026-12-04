@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ClipPulse — YouTube → Видео до 1 минуты</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="bg-glow bg-glow-1"></div>
+  <div class="bg-glow bg-glow-2"></div>
+
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="6 4 20 12 6 20 6 4"></polygon>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-name">ClipPulse</div>
+          <div class="brand-sub">YouTube → хайлайты до 60 сек</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="openSettingsBtn" class="mode-pill" type="button" title="Настроить Gemini API ключ">
+          <span class="status-dot" id="aiStatusDot"></span>
+          <span id="aiStatusText">Локальный режим</span>
+          <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-content">
+    <!-- Hero / URL Input -->
+    <section class="hero-card">
+      <div class="hero-head">
+        <h1>Превратите любое YouTube-видео в <span class="gradient-text">ролик до 1 минуты</span></h1>
+        <p class="hero-desc">
+          Вставьте ссылку — программа проанализирует субтитры и пики интереса зрителей, подберёт лучшие фрагменты и соберёт готовый MP4 в формате 9:16 или 16:9.
+        </p>
+      </div>
+
+      <form id="analyzeForm" class="url-form">
+        <div class="url-input-wrap">
+          <svg class="url-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
+          </svg>
+          <input
+            id="youtubeUrl"
+            type="url"
+            placeholder="https://www.youtube.com/watch?v=..."
+            autocomplete="off"
+            required
+          />
+          <button id="clearUrlBtn" type="button" class="clear-btn hidden" aria-label="Очистить">×</button>
+        </div>
+
+        <div class="analyze-controls">
+          <label class="inline-select">
+            <span>Длительность</span>
+            <select id="targetDuration">
+              <option value="30">до 30 сек</option>
+              <option value="45">до 45 сек</option>
+              <option value="55" selected>до 55 сек</option>
+              <option value="60">до 60 сек</option>
+            </select>
+          </label>
+
+          <label class="inline-select">
+            <span>Анализ</span>
+            <select id="analysisMode">
+              <option value="auto" selected>Гибридный (Авто)</option>
+              <option value="ai">ИИ (Gemini API)</option>
+              <option value="local">Локально (без ключа)</option>
+            </select>
+          </label>
+
+          <button id="analyzeBtn" type="submit" class="btn btn-primary">
+            <span class="btn-label">Анализировать видео</span>
+            <span class="spinner hidden" id="analyzeSpinner"></span>
+          </button>
+        </div>
+      </form>
+
+      <div id="analyzeError" class="alert alert-error hidden" role="alert"></div>
+      <div id="analyzeNotice" class="alert alert-info hidden"></div>
+    </section>
+
+    <!-- Analysis & Studio Workspace -->
+    <section id="workspace" class="workspace hidden">
+      <!-- Video Info & Timeline Card -->
+      <div class="card video-summary-card">
+        <div class="video-meta-row">
+          <img id="videoThumb" class="video-thumb" src="" alt="Превью видео" />
+          <div class="video-meta-info">
+            <div class="badge-row">
+              <span id="modeUsedBadge" class="badge badge-accent">Локальный анализ</span>
+              <span id="durationBadge" class="badge">00:00</span>
+              <span id="transcriptBadge" class="badge">Субтитры</span>
+              <span id="heatmapBadge" class="badge hidden">YouTube Heatmap</span>
+            </div>
+            <h2 id="videoTitle" class="video-title">Название видео</h2>
+            <div id="videoChannel" class="video-channel">Канал</div>
+            <p id="overallSummary" class="overall-summary"></p>
+          </div>
+        </div>
+
+        <div class="timeline-block">
+          <div class="timeline-header">
+            <span class="timeline-label">Таймлайн видео и выбранные фрагменты</span>
+            <span id="timelineLegend" class="timeline-legend"></span>
+          </div>
+          <div id="timelineBar" class="timeline-bar">
+            <svg id="heatmapSvg" class="heatmap-svg" preserveAspectRatio="none" viewBox="0 0 1000 100"></svg>
+            <div id="timelineClipsLayer" class="timeline-clips-layer"></div>
+          </div>
+          <div class="timeline-ticks">
+            <span>00:00</span>
+            <span id="tickMid">00:00</span>
+            <span id="tickEnd">00:00</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 2-column Studio Grid -->
+      <div class="studio-grid">
+        <!-- Left: Clips Editor -->
+        <div class="card clips-panel">
+          <div class="panel-header">
+            <div>
+              <h3>Выбранные хайлайты</h3>
+              <p class="panel-sub">Вы можете подправить таймкоды, отключить или добавить фрагменты</p>
+            </div>
+            <div class="total-meter" id="totalDurationMeter">
+              <span id="totalDurationText">0.0 / 60.0 сек</span>
+            </div>
+          </div>
+
+          <div class="short-title-group">
+            <label for="shortTitleInput">Название будущего ролика</label>
+            <input id="shortTitleInput" type="text" placeholder="Короткий заголовок..." />
+          </div>
+
+          <div id="overLimitBar" class="alert alert-warn hidden">
+            <span>Суммарная длительность превышает 60 секунд. Уменьшите фрагменты или нажмите кнопку:</span>
+            <button id="autoTrimBtn" type="button" class="btn btn-sm btn-secondary">Уместить в 58 сек</button>
+          </div>
+
+          <div id="clipsList" class="clips-list"></div>
+
+          <div class="clips-footer">
+            <button id="addClipBtn" type="button" class="btn btn-ghost">
+              + Добавить свой фрагмент
+            </button>
+          </div>
+        </div>
+
+        <!-- Right: Export Settings & Preview -->
+        <div class="card render-panel">
+          <div class="panel-header">
+            <div>
+              <h3>Сборка видео</h3>
+              <p class="panel-sub">Формат, кадрирование и субтитры</p>
+            </div>
+          </div>
+
+          <div class="setting-group">
+            <span class="setting-label">Формат кадра</span>
+            <div class="segmented" id="aspectRatioGroup">
+              <button type="button" class="seg-btn active" data-value="9:16">
+                <span class="ratio-icon ratio-916"></span>
+                <span>
+                  <strong>9:16</strong>
+                  <small>Shorts / Reels</small>
+                </span>
+              </button>
+              <button type="button" class="seg-btn" data-value="16:9">
+                <span class="ratio-icon ratio-169"></span>
+                <span>
+                  <strong>16:9</strong>
+                  <small>Горизонтальный</small>
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div class="setting-group" id="cropModeGroup">
+            <span class="setting-label">Кадрирование для 9:16</span>
+            <div class="segmented" id="cropModeButtons">
+              <button type="button" class="seg-btn active" data-value="crop">
+                <span>
+                  <strong>Заполнение (Crop)</strong>
+                  <small>На весь экран по центру</small>
+                </span>
+              </button>
+              <button type="button" class="seg-btn" data-value="blur">
+                <span>
+                  <strong>Размытый фон (Blur)</strong>
+                  <small>Весь кадр без обрезки</small>
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div class="setting-group">
+            <label class="toggle-row" for="burnSubtitlesToggle">
+              <div>
+                <strong>Вшить субтитры поверх видео</strong>
+                <small id="subtitlesHint">Динамичные подписи из транскрипта</small>
+              </div>
+              <input id="burnSubtitlesToggle" type="checkbox" checked />
+              <span class="toggle-switch"></span>
+            </label>
+
+            <div id="subtitleOptionsBox" class="sub-panel">
+              <div class="sub-panel-row">
+                <span class="mini-label">Стиль субтитров</span>
+                <div class="chip-group" id="subtitleStyleGroup">
+                  <button type="button" class="chip-btn active" data-value="karaoke">Караоке (акцент)</button>
+                  <button type="button" class="chip-btn" data-value="neon_box">Неон-бокс</button>
+                  <button type="button" class="chip-btn" data-value="classic">Классика</button>
+                </div>
+              </div>
+              <div class="sub-panel-row">
+                <span class="mini-label">Позиция</span>
+                <div class="chip-group" id="subtitlePosGroup">
+                  <button type="button" class="chip-btn active" data-value="bottom">Снизу</button>
+                  <button type="button" class="chip-btn" data-value="center">По центру</button>
+                  <button type="button" class="chip-btn" data-value="top">Сверху</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Content Uniqualization -->
+          <div class="setting-group">
+            <div class="setting-label-row">
+              <span class="setting-label">Уникализация контента</span>
+              <span id="uniqSummaryBadge" class="badge badge-accent">Мягкая</span>
+            </div>
+
+            <div class="chip-group chip-group-4" id="uniqPresetGroup">
+              <button type="button" class="chip-btn" data-preset="off">Выкл</button>
+              <button type="button" class="chip-btn active" data-preset="soft">Мягкая</button>
+              <button type="button" class="chip-btn" data-preset="strong">Сильная</button>
+              <button type="button" class="chip-btn" data-preset="custom">Своя</button>
+            </div>
+
+            <div id="uniqDetailsBox" class="sub-panel">
+              <div class="uniq-checks">
+                <label class="uniq-check"><input type="checkbox" id="uniqColor" checked /><span>Цветокоррекция</span></label>
+                <label class="uniq-check"><input type="checkbox" id="uniqZoom" checked /><span>Зум-кроп (+6%)</span></label>
+                <label class="uniq-check"><input type="checkbox" id="uniqFlip" /><span>Зеркало (Flip)</span></label>
+                <label class="uniq-check"><input type="checkbox" id="uniqPitch" checked /><span>Звук (Pitch/EQ)</span></label>
+                <label class="uniq-check"><input type="checkbox" id="uniqProgress" checked /><span>Полоса прогресса</span></label>
+                <label class="uniq-check"><input type="checkbox" id="uniqBanner" /><span>Заголовок сверху</span></label>
+                <label class="uniq-check"><input type="checkbox" id="uniqMeta" checked /><span>Очистка метаданных</span></label>
+              </div>
+              <div class="speed-row">
+                <span class="mini-label">Темп видео</span>
+                <div class="chip-group" id="uniqSpeedGroup">
+                  <button type="button" class="chip-btn" data-speed="1.0">1.00×</button>
+                  <button type="button" class="chip-btn active" data-speed="1.04">1.04×</button>
+                  <button type="button" class="chip-btn" data-speed="1.08">1.08×</button>
+                  <button type="button" class="chip-btn" data-speed="1.12">1.12×</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <button id="renderBtn" type="button" class="btn btn-primary btn-full btn-lg">
+            Создать видео до 1 минуты
+          </button>
+
+          <!-- Render Progress -->
+          <div id="renderProgressBox" class="progress-box hidden">
+            <div class="progress-top">
+              <span id="renderStageText">Подготовка...</span>
+              <strong id="renderPercentText">0%</strong>
+            </div>
+            <div class="progress-track">
+              <div id="renderProgressFill" class="progress-fill" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <div id="renderError" class="alert alert-error hidden"></div>
+
+          <!-- Ready Output Preview -->
+          <div id="outputPreviewBox" class="output-box hidden">
+            <div class="output-head">
+              <span class="badge badge-success">Готово</span>
+              <span id="outputMeta" class="output-meta">9:16 • 45 сек</span>
+            </div>
+            <div id="playerFrame" class="player-frame vertical">
+              <video id="outputVideo" controls playsinline></video>
+            </div>
+            <div class="output-actions">
+              <a id="downloadLink" class="btn btn-primary btn-full" href="#" download>
+                Скачать MP4
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- History of Created Videos -->
+    <section id="historySection" class="history-section">
+      <div class="section-head">
+        <h2>Готовые видео</h2>
+        <span id="historyCount" class="muted">0 роликов</span>
+      </div>
+      <div id="historyEmpty" class="history-empty">
+        Здесь появятся все нарезанные ролики — их можно пересмотреть и скачать в любой момент.
+      </div>
+      <div id="historyGrid" class="history-grid"></div>
+    </section>
+  </main>
+
+  <!-- Settings Modal (Gemini API Key) -->
+  <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="settingsTitle">Настройки ИИ-анализа (Gemini)</h3>
+        <button id="closeSettingsBtn" type="button" class="icon-btn" aria-label="Закрыть">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">
+          Без ключа программа работает в <strong>локальном режиме</strong> (по YouTube Heatmap и анализу текста субтитров).
+          Если добавить API-ключ <strong>Google Gemini</strong>, ИИ будет сам выбирать самые виральные хуки и формулировать заголовки.
+        </p>
+
+        <div class="field-group">
+          <label for="geminiKeyInput">Gemini API Key</label>
+          <div class="secret-input-wrap">
+            <input id="geminiKeyInput" type="password" placeholder="AIza..." autocomplete="off" />
+            <button id="toggleKeyVisibility" type="button" class="btn btn-sm btn-ghost">Показать</button>
+          </div>
+          <small class="field-hint">Ключ хранится только локально в вашем браузере (localStorage).</small>
+        </div>
+
+        <div class="field-group">
+          <label for="geminiModelSelect">Модель Gemini</label>
+          <select id="geminiModelSelect">
+            <option value="gemini-2.5-flash" selected>gemini-2.5-flash (быстрая и точная)</option>
+            <option value="gemini-2.0-flash">gemini-2.0-flash (запасная)</option>
+          </select>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="clearKeyBtn" type="button" class="btn btn-ghost">Удалить ключ</button>
+        <button id="saveSettingsBtn" type="button" class="btn btn-primary">Сохранить</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
