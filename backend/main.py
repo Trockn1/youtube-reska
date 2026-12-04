@@ -40,7 +40,12 @@ from .models import (
     VideoMeta,
 )
 from .reframe_service import is_face_tracking_available
-from .renderer import detect_best_video_encoder, generate_srt_text, render_short_video
+from .renderer import (
+    detect_best_video_encoder,
+    generate_cover_image,
+    generate_srt_text,
+    render_short_video,
+)
 from .whisper_service import is_whisper_available, transcribe_media
 from .youtube_service import (
     clear_cache,
@@ -661,13 +666,36 @@ def _run_render_pipeline(job_id: str, req: RenderRequest) -> None:
                 meta_out=meta_out,
             )
 
+            _update_job(job_id, status="rendering", progress=97, stage="Генерация обложки и SRT...")
+            cover_path = OUTPUT_DIR / f"{job_id}_cover.jpg"
+            cover_res = generate_cover_image(
+                video_path=output_path,
+                cover_path=cover_path,
+                title=req.short_title or req.video_title,
+                aspect_ratio=req.aspect_ratio,
+                duration=final_dur,
+                subtitle_font=req.subtitle_font,
+                subtitle_accent_color=req.subtitle_accent_color,
+            )
+
+            srt_url: Optional[str] = None
+            if req.transcript:
+                uniq_on = bool(req.uniqualization.enabled and req.uniqualization.preset != "off")
+                eff_speed = float(req.uniqualization.speed) if uniq_on else 1.0
+                srt_content = generate_srt_text(valid_clips, req.transcript, speed=eff_speed)
+                if srt_content.strip():
+                    (OUTPUT_DIR / f"{job_id}.srt").write_text(srt_content, encoding="utf-8")
+                    srt_url = f"/api/videos/{job_id}.srt"
+
             filename = _safe_filename(req.short_title or req.video_title, fallback=f"short_{job_id}")
             _update_job(
                 job_id,
                 status="done",
                 progress=100,
-                stage="Готово! Видео собрано.",
+                stage="Готово! Видео и обложка собраны.",
                 output_url=f"/api/videos/{job_id}.mp4",
+                cover_url=f"/api/videos/{job_id}_cover.jpg" if cover_res else None,
+                srt_url=srt_url,
                 download_filename=filename,
                 duration=final_dur,
                 encoder_used=meta_out.get("encoder_used"),
@@ -813,6 +841,14 @@ def api_export_zip(req: ExportZipRequest) -> Response:
             prefix = f"{idx:02d}_{base_title}"
             zf.write(mp4, arcname=f"{prefix}.mp4")
 
+            cover_jpg = OUTPUT_DIR / f"{safe}_cover.jpg"
+            if cover_jpg.exists():
+                zf.write(cover_jpg, arcname=f"{prefix}_cover.jpg")
+
+            srt_file = OUTPUT_DIR / f"{safe}.srt"
+            if srt_file.exists():
+                zf.write(srt_file, arcname=f"{prefix}.srt")
+
             desc_lines = [f"Заголовок: {meta.get('short_title', '')}"]
             if meta.get("description"):
                 desc_lines.append(f"\nОписание:\n{meta['description']}")
@@ -856,8 +892,10 @@ def api_delete_history(job_id: str) -> dict:
     safe = _safe_id(job_id)
     mp4 = OUTPUT_DIR / f"{safe}.mp4"
     meta = OUTPUT_DIR / f"{safe}.json"
+    cover = OUTPUT_DIR / f"{safe}_cover.jpg"
+    srt = OUTPUT_DIR / f"{safe}.srt"
     removed = False
-    for p in (mp4, meta):
+    for p in (mp4, meta, cover, srt):
         if p.exists():
             p.unlink()
             removed = True
@@ -866,6 +904,48 @@ def api_delete_history(job_id: str) -> dict:
     if not removed:
         raise HTTPException(status_code=404, detail="Видео не найдено.")
     return {"deleted": True, "job_id": safe}
+
+
+@app.get("/api/videos/{job_id}_cover.jpg")
+def api_get_cover(job_id: str, download: bool = Query(default=False)) -> FileResponse:
+    safe = _safe_id(job_id)
+    cover = OUTPUT_DIR / f"{safe}_cover.jpg"
+    if not cover.exists():
+        raise HTTPException(status_code=404, detail="Обложка не найдена.")
+    headers = {}
+    if download:
+        filename = f"cover_{safe}.jpg"
+        meta = OUTPUT_DIR / f"{safe}.json"
+        if meta.exists():
+            try:
+                data = json.loads(meta.read_text(encoding="utf-8"))
+                if data.get("short_title"):
+                    filename = _safe_filename(data["short_title"], fallback=f"cover_{safe}", ext="_cover.jpg")
+            except Exception:
+                pass
+        headers["Content-Disposition"] = _build_content_disposition(filename, f"cover_{safe}.jpg", ext=".jpg")
+    return FileResponse(cover, media_type="image/jpeg", headers=headers)
+
+
+@app.get("/api/videos/{job_id}.srt")
+def api_get_job_srt(job_id: str, download: bool = Query(default=True)) -> FileResponse:
+    safe = _safe_id(job_id)
+    srt = OUTPUT_DIR / f"{safe}.srt"
+    if not srt.exists():
+        raise HTTPException(status_code=404, detail="SRT-файл не найден.")
+    headers = {}
+    if download:
+        filename = f"subtitles_{safe}.srt"
+        meta = OUTPUT_DIR / f"{safe}.json"
+        if meta.exists():
+            try:
+                data = json.loads(meta.read_text(encoding="utf-8"))
+                if data.get("short_title"):
+                    filename = _safe_filename(data["short_title"], fallback=f"subtitles_{safe}", ext=".srt")
+            except Exception:
+                pass
+        headers["Content-Disposition"] = _build_content_disposition(filename, f"subtitles_{safe}.srt", ext=".srt")
+    return FileResponse(srt, media_type="application/x-subrip; charset=utf-8", headers=headers)
 
 
 @app.get("/api/videos/{job_id}.mp4")

@@ -41,6 +41,10 @@ NICHE_PRESETS: dict[str, dict[str, str]] = {
         "label": "Обучение / Гайды / Разбор",
         "instruction": "Выбирай конкретные пошаговые советы, лайфхаки, разоблачения мифов и чёткие объяснения сложных вещей простыми словами.",
     },
+    "aggressive_hook": {
+        "label": "Агрессивный хук (макс. удержание)",
+        "instruction": "Ищи самые провокационные, контрастные и шокирующие заявления. Первые 2 секунды должны бить прямо в боль или интригу без раскачки, резкий темп, максимальный кликбейт в заголовке.",
+    },
     "business": {
         "label": "Бизнес / Деньги / Мотивация",
         "instruction": "Ищи жёсткие инсайты про деньги, ошибки предпринимателей, конкретные цифры, кейсы и сильные мотивационные тезисы.",
@@ -293,6 +297,8 @@ class RenderJob(BaseModel):
     stage: str = "Ожидание..."
     error: Optional[str] = None
     output_url: Optional[str] = None
+    cover_url: Optional[str] = None
+    srt_url: Optional[str] = None
     download_filename: Optional[str] = None
     duration: Optional[float] = None
     encoder_used: Optional[str] = None

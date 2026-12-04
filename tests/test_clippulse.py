@@ -34,6 +34,7 @@ from backend.renderer import (
     _escape_ffmpeg_filter_path,
     detect_best_video_encoder,
     generate_ass_overlay,
+    generate_cover_image,
     generate_srt_text,
     hex_to_ass_color,
     render_short_video,
@@ -614,9 +615,11 @@ def test_local_upload_srt_zip_and_cookies_api(tmp_path: Path, monkeypatch):
     assert r_srt.status_code == 200
     assert "Тестовая строка" in r_srt.text
 
-    # 2) ZIP export with MP4 + publish description
+    # 2) ZIP export with MP4 + cover JPG + SRT + publish description
     jid = "zipjob01"
     (main_mod.OUTPUT_DIR / f"{jid}.mp4").write_bytes(b"FAKE_MP4_DATA" * 64)
+    (main_mod.OUTPUT_DIR / f"{jid}_cover.jpg").write_bytes(b"\xff\xd8\xff\xe0FAKE_JPG" * 32)
+    (main_mod.OUTPUT_DIR / f"{jid}.srt").write_text("1\n00:00:00,000 --> 00:00:02,000\nПривет\n", encoding="utf-8")
     (main_mod.OUTPUT_DIR / f"{jid}.json").write_text(
         json.dumps(
             {
@@ -632,11 +635,16 @@ def test_local_upload_srt_zip_and_cookies_api(tmp_path: Path, monkeypatch):
         ),
         encoding="utf-8",
     )
+    assert client.get(f"/api/videos/{jid}_cover.jpg?download=1").status_code == 200
+    assert client.get(f"/api/videos/{jid}.srt?download=1").status_code == 200
+
     r_zip = client.post("/api/export/zip", json={"job_ids": [jid], "archive_name": "Пакет шортсов"})
     assert r_zip.status_code == 200
     with zipfile.ZipFile(io.BytesIO(r_zip.content), "r") as zf:
         names = zf.namelist()
         assert any(n.endswith(".mp4") for n in names)
+        assert any(n.endswith("_cover.jpg") for n in names)
+        assert any(n.endswith(".srt") for n in names)
         txt_name = next(n for n in names if n.endswith("_publish.txt"))
         pub_txt = zf.read(txt_name).decode("utf-8")
         assert "Описание ролика" in pub_txt and "#shorts" in pub_txt
@@ -666,3 +674,21 @@ def test_local_upload_srt_zip_and_cookies_api(tmp_path: Path, monkeypatch):
     assert r_ck.status_code == 200 and r_ck.json()["has_cookies_file"] is True
     r_ck_del = client.delete("/api/settings/cookies")
     assert r_ck_del.status_code == 200 and r_ck_del.json()["has_cookies_file"] is False
+
+
+def test_cover_image_generation_e2e(tmp_path: Path):
+    src = _create_synthetic_video(tmp_path / "cover_src.mp4", duration=3.0)
+    cover = tmp_path / "cover_out.jpg"
+    res = generate_cover_image(
+        video_path=src,
+        cover_path=cover,
+        title="Главный секрет вирусных шортсов 2026",
+        aspect_ratio="9:16",
+        duration=3.0,
+        subtitle_font="Impact",
+        subtitle_accent_color="#39FF14",
+    )
+    assert res is not None and cover.exists()
+    assert cover.stat().st_size > 5_000
+    # JPEG magic bytes
+    assert cover.read_bytes()[:2] == b"\xff\xd8"

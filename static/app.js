@@ -279,6 +279,10 @@
     playerFrame: $("playerFrame"),
     outputVideo: $("outputVideo"),
     downloadLink: $("downloadLink"),
+    outputExtrasRow: $("outputExtrasRow"),
+    outputCoverThumb: $("outputCoverThumb"),
+    downloadCoverLink: $("downloadCoverLink"),
+    downloadSrtLink: $("downloadSrtLink"),
 
     historyCount: $("historyCount"),
     exportHistoryZipBtn: $("exportHistoryZipBtn"),
@@ -2222,6 +2226,20 @@
     els.outputVideo.src = `${job.output_url}?t=${Date.now()}`;
     els.downloadLink.href = `${job.output_url}?download=1`;
     els.downloadLink.setAttribute("download", job.download_filename || `short_${job.job_id}.mp4`);
+
+    const hasCover = Boolean(job.cover_url);
+    const hasSrt = Boolean(job.srt_url);
+    els.outputExtrasRow.classList.toggle("hidden", !hasCover && !hasSrt);
+    els.outputCoverThumb.classList.toggle("hidden", !hasCover);
+    els.downloadCoverLink.classList.toggle("hidden", !hasCover);
+    if (hasCover) {
+      els.outputCoverThumb.src = `${job.cover_url}?t=${Date.now()}`;
+      els.downloadCoverLink.href = `${job.cover_url}?download=1`;
+    }
+    els.downloadSrtLink.classList.toggle("hidden", !hasSrt);
+    if (hasSrt) {
+      els.downloadSrtLink.href = `${job.srt_url}?download=1`;
+    }
   }
 
   els.renderBtn.addEventListener("click", startRender);
@@ -2317,7 +2335,17 @@
           loadHistory();
         });
 
-        actions.append(dl, del);
+        actions.append(dl);
+        if (item.cover_url) {
+          const cov = document.createElement("a");
+          cov.className = "btn btn-sm btn-ghost";
+          cov.href = `${item.cover_url}?download=1`;
+          cov.title = "Скачать обложку JPG";
+          cov.textContent = "🖼️";
+          cov.style.flex = "0 0 auto";
+          actions.append(cov);
+        }
+        actions.append(del);
         body.append(title, meta, actions);
         card.append(wrap, body);
         els.historyGrid.appendChild(card);

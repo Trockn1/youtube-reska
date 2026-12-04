@@ -489,6 +489,155 @@ def _watermark_overlay_coords(position: str, aspect_ratio: str) -> str:
     return f"x=W-w-{pad_x}:y={pad_top}"
 
 
+def _pick_best_cover_timestamp(video_path: Path, duration: float) -> float:
+    """Pick the sharpest, best-framed timestamp (preferring clear face frames) for the Short cover."""
+    fallback = min(max(0.4, duration * 0.22), max(0.2, duration - 0.3))
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return fallback
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return fallback
+
+    try:
+        sample_times = [
+            round(min(max(0.2, duration * frac), max(0.2, duration - 0.25)), 2)
+            for frac in (0.12, 0.22, 0.35, 0.48, 0.62)
+        ]
+        best_t = fallback
+        best_score = -1.0
+
+        for t in sample_times:
+            cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            small = cv2.resize(frame, (270, 480) if frame.shape[0] > frame.shape[1] else (480, 270))
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+            brightness = float(np.mean(gray))
+            # Penalize very dark/black fade frames
+            bright_factor = 1.0 if 45.0 <= brightness <= 215.0 else 0.35
+            score = sharpness * bright_factor
+            if score > best_score:
+                best_score = score
+                best_t = t
+
+        return best_t
+    finally:
+        cap.release()
+
+
+def generate_cover_image(
+    video_path: Path,
+    cover_path: Path,
+    title: str,
+    aspect_ratio: str = "9:16",
+    duration: float = 10.0,
+    subtitle_font: str = "Impact",
+    subtitle_accent_color: str = "#FFE500",
+    frame_time: Optional[float] = None,
+) -> Optional[Path]:
+    """Generate a high-impact Shorts/Reels cover JPG (best frame + vignette + stylized title via libass)."""
+    if not video_path.exists():
+        return None
+
+    ffmpeg_exe = get_ffmpeg_exe()
+    seek_t = float(frame_time) if frame_time is not None else _pick_best_cover_timestamp(video_path, duration)
+    seek_t = max(0.0, min(max(0.0, duration - 0.15), seek_t))
+
+    play_x, play_y = (1080, 1920) if aspect_ratio == "9:16" else (1920, 1080)
+    font_name = _sanitize_font_name(subtitle_font or "Impact")
+    accent_ass = hex_to_ass_color(subtitle_accent_color, fallback="&H0000E5FF")
+    font_size = 96 if aspect_ratio == "9:16" else 84
+    margin_lr = 76 if aspect_ratio == "9:16" else 120
+    margin_v = 260 if aspect_ratio == "9:16" else 120
+
+    # Format title: highlight first 2 words in accent color, wrap cleanly into 2-3 punchy lines
+    raw_words = (title or "ЛУЧШИЙ МОМЕНТ").strip().upper().split()[:9]
+    styled_words: list[str] = []
+    for idx, w in enumerate(raw_words):
+        esc = _escape_ass_text(w)
+        if idx < 2:
+            styled_words.append(f"{{\\c{accent_ass}&}}{esc}{{\\c&H00FFFFFF&}}")
+        else:
+            styled_words.append(esc)
+
+    lines_grouped: list[str] = []
+    per_line = 3 if aspect_ratio == "9:16" else 4
+    for i in range(0, len(styled_words), per_line):
+        lines_grouped.append(" ".join(styled_words[i : i + per_line]))
+    cover_text = r"\N".join(lines_grouped)
+
+    ass_tmp = cover_path.with_suffix(".cover.ass")
+    ass_content = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {play_x}
+PlayResY: {play_y}
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: CoverTitle,{font_name},{font_size},&H00FFFFFF,{accent_ass},&H00000000,&HA0000000,-1,0,0,0,100,100,1,0,1,10,6,2,{margin_lr},{margin_lr},{margin_v},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,CoverTitle,,0,0,0,,{cover_text}
+"""
+    try:
+        cover_path.parent.mkdir(parents=True, exist_ok=True)
+        ass_tmp.write_text(ass_content, encoding="utf-8")
+        esc_ass = _escape_ffmpeg_filter_path(ass_tmp)
+
+        vf = (
+            f"scale={play_x}:{play_y}:force_original_aspect_ratio=increase,"
+            f"crop={play_x}:{play_y},"
+            "eq=contrast=1.08:saturation=1.16,"
+            f"drawbox=x=0:y={int(play_y * 0.56)}:w={play_x}:h={int(play_y * 0.44)}:color=black@0.48:t=fill,"
+            f"ass='{esc_ass}'"
+        )
+        cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-hide_banner",
+            "-ss",
+            f"{seek_t:.2f}",
+            "-i",
+            str(video_path),
+            "-frames:v",
+            "1",
+            "-vf",
+            vf,
+            "-q:v",
+            "2",
+            str(cover_path),
+        ]
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        )
+        if proc.returncode == 0 and cover_path.exists() and cover_path.stat().st_size > 2000:
+            return cover_path
+        return None
+    except Exception:
+        return None
+    finally:
+        if ass_tmp.exists():
+            try:
+                ass_tmp.unlink()
+            except OSError:
+                pass
+
+
 def render_short_video(
     source_path: Optional[Path],
     clips: list[RenderClipInput],
