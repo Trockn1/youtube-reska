@@ -19,7 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from .analyzer import analyze_video, score_short_cut
+from .analyzer import analyze_video, compute_local_viral_metrics, score_short_cut
 from .models import (
     DEFAULT_GEMINI_MODEL,
     NICHE_PRESETS,
@@ -31,6 +31,7 @@ from .models import (
     BatchRenderRequest,
     BatchRenderResponse,
     CacheStats,
+    ClipSegment,
     ExportSrtRequest,
     ExportZipRequest,
     RenderJob,
@@ -739,6 +740,35 @@ def _enqueue_render_job(req: RenderRequest, batch_id: str | None = None, pack_id
     req_clean = req.model_copy(update={"clips": valid_clips})
 
     uniq_enabled = bool(req.uniqualization.enabled and req.uniqualization.preset != "off")
+    viral_metrics = req.viral_metrics
+    if viral_metrics is None:
+        # Always compute 0-100 viral metrics for every rendered cut even if caller didn't pass them
+        pseudo_meta = VideoMeta(
+            video_id=req.video_id,
+            url=req.url,
+            title=req.video_title,
+            channel="",
+            duration=float(req.video_duration or max((c.end for c in valid_clips), default=60.0)),
+            thumbnail="",
+            source_type=req.source_type,
+            has_transcript=bool(req.transcript),
+        )
+        pseudo_clips = [
+            ClipSegment(id=f"rc_{i}", start=c.start, end=c.end, title=c.title or f"Фрагмент #{i+1}", reason="", score=80)
+            for i, c in enumerate(valid_clips)
+        ]
+        viral_metrics = compute_local_viral_metrics(
+            video=pseudo_meta,
+            clips=pseudo_clips,
+            transcript=req.transcript,
+            heatmap=[],
+            short_title=req.short_title or req.video_title,
+            burn_subtitles=req.burn_subtitles,
+            remove_silence=req.remove_silence,
+            crop_mode=req.crop_mode,
+            aspect_ratio=req.aspect_ratio,
+        )
+
     job_id = uuid.uuid4().hex[:10]
     job = RenderJob(
         job_id=job_id,
@@ -758,6 +788,7 @@ def _enqueue_render_job(req: RenderRequest, batch_id: str | None = None, pack_id
         description=req.description,
         hashtags=req.hashtags,
         pinned_comment=req.pinned_comment,
+        viral_metrics=viral_metrics,
         created_at=datetime.now(timezone.utc).isoformat(),
     )
     with JOBS_LOCK:
@@ -816,6 +847,7 @@ def api_render_batch(req: BatchRenderRequest) -> BatchRenderResponse:
             description=item.description,
             hashtags=item.hashtags,
             pinned_comment=item.pinned_comment,
+            viral_metrics=item.viral_metrics,
             uniqualization=req.uniqualization,
             transcript=req.transcript,
         )
@@ -870,6 +902,16 @@ def api_export_zip(req: ExportZipRequest) -> Response:
                 zf.write(srt_file, arcname=f"{prefix}.srt")
 
             desc_lines = [f"Заголовок: {meta.get('short_title', '')}"]
+            vm = meta.get("viral_metrics")
+            if isinstance(vm, dict):
+                desc_lines.append(
+                    f"Оценка виральности: {vm.get('overall_score', 0)}/100 (Ранг {vm.get('grade', '-')}, шанс залёта {vm.get('viral_probability', 0)}%) — {vm.get('verdict', '')}"
+                )
+                desc_lines.append(
+                    f"Хук: {vm.get('hook_score', 0)}/100 | Интерес: {vm.get('interest_score', 0)}/100 | "
+                    f"Вовлечённость: {vm.get('engagement_score', 0)}/100 | Удержание: {vm.get('retention_score', 0)}/100 | "
+                    f"Эмоции: {vm.get('emotion_score', 0)}/100 | Финал: {vm.get('payoff_score', 0)}/100"
+                )
             if meta.get("description"):
                 desc_lines.append(f"\nОписание:\n{meta['description']}")
             if meta.get("hashtags"):

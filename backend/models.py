@@ -271,6 +271,7 @@ class RenderRequest(BaseModel):
     description: str = ""
     hashtags: list[str] = Field(default_factory=list)
     pinned_comment: str = ""
+    viral_metrics: Optional[ViralMetrics] = None
     uniqualization: UniqualizationOptions = Field(default_factory=UniqualizationOptions)
     transcript: list[TranscriptCue] = Field(default_factory=list)
 
@@ -282,6 +283,7 @@ class BatchRenderItem(BaseModel):
     description: str = ""
     hashtags: list[str] = Field(default_factory=list)
     pinned_comment: str = ""
+    viral_metrics: Optional[ViralMetrics] = None
 
 
 class BatchRenderRequest(BaseModel):
@@ -345,6 +347,7 @@ class RenderJob(BaseModel):
     description: str = ""
     hashtags: list[str] = Field(default_factory=list)
     pinned_comment: str = ""
+    viral_metrics: Optional[ViralMetrics] = None
     created_at: str = ""
 
 

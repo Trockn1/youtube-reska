@@ -138,6 +138,7 @@
     analysisMode: $("analysisMode"),
     analyzeBtn: $("analyzeBtn"),
     analyzeSpinner: $("analyzeSpinner"),
+    autoRenderToggle: $("autoRenderToggle"),
     analyzeError: $("analyzeError"),
     analyzeNotice: $("analyzeNotice"),
 
@@ -298,6 +299,7 @@
     downloadBatchZipBtn: $("downloadBatchZipBtn"),
     renderError: $("renderError"),
     outputPreviewBox: $("outputPreviewBox"),
+    outputViralBadge: $("outputViralBadge"),
     outputMeta: $("outputMeta"),
     playerFrame: $("playerFrame"),
     outputVideo: $("outputVideo"),
@@ -308,6 +310,7 @@
     downloadSrtLink: $("downloadSrtLink"),
 
     historyCount: $("historyCount"),
+    historySortSelect: $("historySortSelect"),
     exportHistoryZipBtn: $("exportHistoryZipBtn"),
     historyEmpty: $("historyEmpty"),
     historyGrid: $("historyGrid"),
@@ -1001,6 +1004,15 @@
         previewRangeInPlayer(clip.start, clip.end, `#${idx + 1}: ${clip.title}`);
       });
 
+      const cutOneBtn = document.createElement("button");
+      cutOneBtn.type = "button";
+      cutOneBtn.className = "mini-btn cut-btn";
+      cutOneBtn.title = "Сразу вырезать и скачать только этот фрагмент (с оценкой 0–100)";
+      cutOneBtn.textContent = "✂";
+      cutOneBtn.addEventListener("click", () => {
+        renderSingleClipDirectly(clip);
+      });
+
       const scorePill = document.createElement("span");
       scorePill.className = "score-pill";
       scorePill.textContent = `${clip.score}/100`;
@@ -1044,7 +1056,7 @@
         renderSubtitlesEditor();
       });
 
-      actions.append(playBtn, scorePill, upBtn, downBtn, delBtn);
+      actions.append(playBtn, cutOneBtn, scorePill, upBtn, downBtn, delBtn);
       top.append(titleWrap, actions);
 
       const times = document.createElement("div");
@@ -1650,6 +1662,19 @@
   }
 
   // ===== Source Tabs, Niche Preset & Analyze Submit =====
+  function syncAnalyzeBtnLabel() {
+    const autoCut = els.autoRenderToggle?.checked;
+    const lbl = els.analyzeBtn.querySelector(".btn-label");
+    if (!lbl) return;
+    if (state.sourceMode === "local") {
+      lbl.textContent = autoCut ? "🚀 Загрузить, оценить и нарезать MP4" : "Загрузить и открыть";
+    } else {
+      lbl.textContent = autoCut ? "🚀 Найти, оценить и нарезать MP4" : "Анализировать видео";
+    }
+  }
+
+  els.autoRenderToggle.addEventListener("change", syncAnalyzeBtnLabel);
+
   els.sourceModeTabs.addEventListener("click", (e) => {
     const btn = e.target.closest(".source-tab");
     if (!btn) return;
@@ -1657,8 +1682,7 @@
     els.sourceModeTabs.querySelectorAll(".source-tab").forEach((b) => b.classList.toggle("active", b === btn));
     els.youtubeSourceRow.classList.toggle("hidden", state.sourceMode !== "youtube");
     els.localSourceRow.classList.toggle("hidden", state.sourceMode !== "local");
-    els.analyzeBtn.querySelector(".btn-label").textContent =
-      state.sourceMode === "local" ? "Загрузить и открыть" : "Анализировать видео";
+    syncAnalyzeBtnLabel();
   });
 
   els.pickLocalFileBtn.addEventListener("click", () => els.localFileInput.click());
@@ -1700,12 +1724,15 @@
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.detail || "Не удалось загрузить видеофайл.");
         populateWorkspace(data);
+        if (els.autoRenderToggle.checked) {
+          triggerAutoCutAfterAnalysis();
+        }
       } catch (err) {
         showError(els.analyzeError, err.message || "Ошибка загрузки файла.");
       } finally {
         els.analyzeBtn.disabled = false;
         els.analyzeSpinner.classList.add("hidden");
-        els.analyzeBtn.querySelector(".btn-label").textContent = "Загрузить и открыть";
+        syncAnalyzeBtnLabel();
       }
       return;
     }
@@ -1740,14 +1767,28 @@
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.detail || "Не удалось проанализировать видео.");
       populateWorkspace(data);
+      if (els.autoRenderToggle.checked) {
+        triggerAutoCutAfterAnalysis();
+      }
     } catch (err) {
       showError(els.analyzeError, err.message || "Ошибка при обращении к серверу.");
     } finally {
       els.analyzeBtn.disabled = false;
       els.analyzeSpinner.classList.add("hidden");
-      els.analyzeBtn.querySelector(".btn-label").textContent = "Анализировать видео";
+      syncAnalyzeBtnLabel();
     }
   });
+
+  function triggerAutoCutAfterAnalysis() {
+    if (!state.packs.length) return;
+    if (state.packs.length > 1) {
+      startBatchRender();
+      els.batchQueueBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } else {
+      startRender();
+      els.renderProgressBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }
 
   // URL clear
   els.youtubeUrl.addEventListener("input", () => {
@@ -2069,7 +2110,69 @@
 
   syncUniqUI();
 
-  // ===== Single Render =====
+  // ===== Single Render & Per-Clip Direct Cut =====
+  async function renderSingleClipDirectly(clip) {
+    if (!state.analysis || !clip || clip.end <= clip.start + 0.3) return;
+    showError(els.renderError, "");
+    els.outputPreviewBox.classList.add("hidden");
+    els.renderProgressBox.classList.remove("hidden");
+    els.renderStageText.textContent = `Вырезаем фрагмент «${clip.title}»...`;
+    els.renderPercentText.textContent = "2%";
+    els.renderProgressFill.style.width = "2%";
+    els.renderBtn.disabled = true;
+    els.renderProgressBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
+
+    try {
+      const resp = await fetch("/api/render", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: state.analysis.video.url,
+          video_id: state.analysis.video.video_id,
+          video_title: state.analysis.video.title,
+          source_type: state.analysis.video.source_type || "youtube",
+          video_duration: state.analysis.video.duration,
+          short_title: clip.title || els.shortTitleInput.value.trim() || state.analysis.short_title,
+          clips: [{ start: clip.start, end: clip.end, title: clip.title }],
+          aspect_ratio: state.aspectRatio,
+          crop_mode: state.cropMode,
+          burn_subtitles: state.burnSubtitles,
+          subtitle_style: state.subtitleStyle,
+          subtitle_position: state.subtitlePosition,
+          subtitle_scale: state.subtitleScale,
+          subtitle_font: state.subtitleFont,
+          subtitle_accent_color: state.subtitleAccentColor,
+          subtitle_animation: state.subtitleAnimation,
+          remove_silence: state.removeSilence,
+          silence_threshold_db: state.silenceThresholdDb,
+          min_silence_sec: state.minSilenceSec,
+          audio_crossfade: state.audioCrossfade,
+          loudnorm: state.loudnorm,
+          music_file: state.musicFile || null,
+          music_volume_db: state.musicVolumeDb,
+          music_ducking: state.musicDucking,
+          watermark_file: state.watermarkFile || null,
+          watermark_position: state.watermarkPosition,
+          watermark_opacity: state.watermarkOpacity,
+          encoder_mode: state.encoderMode,
+          partial_download: state.partialDownload,
+          cookies_browser: getSavedCookiesBrowser() || null,
+          proxy_url: getSavedProxy() || null,
+          uniqualization: state.uniq,
+          transcript: state.analysis.transcript || [],
+        }),
+      });
+      const job = await resp.json();
+      if (!resp.ok) throw new Error(job.detail || "Не удалось вырезать фрагмент.");
+      state.activeJobId = job.job_id;
+      pollJob(job.job_id);
+    } catch (err) {
+      els.renderProgressBox.classList.add("hidden");
+      showError(els.renderError, err.message);
+      updateDurationMeter();
+    }
+  }
+
   async function startRender() {
     if (!state.analysis) return;
     saveCurrentPackState();
@@ -2125,6 +2228,7 @@
           description: els.publishDescInput.value.trim(),
           hashtags: els.publishTagsInput.value.split(/\s+/).filter(Boolean),
           pinned_comment: els.publishPinnedInput.value.trim(),
+          viral_metrics: state.packs[state.activePackIndex]?.viral_metrics || null,
           uniqualization: state.uniq,
           transcript: state.analysis.transcript || [],
         }),
@@ -2191,6 +2295,7 @@
         description: pack.description || "",
         hashtags: pack.hashtags || [],
         pinned_comment: pack.pinned_comment || "",
+        viral_metrics: pack.viral_metrics || null,
         clips: (pack.clips || [])
           .filter((c) => c.enabled !== false && c.end > c.start + 0.3)
           .map((c) => ({ start: c.start, end: c.end, title: c.title })),
@@ -2267,7 +2372,10 @@
 
       const top = document.createElement("div");
       top.className = "batch-job-top";
-      top.innerHTML = `<span class="batch-job-title">#${idx + 1} ${escapeHtml(job.short_title || "Шорт")}</span><strong>${job.progress || 0}%</strong>`;
+      const scHtml = job.viral_metrics
+        ? `<span class="batch-score-pill">${job.viral_metrics.overall_score}/100 • ${job.viral_metrics.viral_probability}%</span>`
+        : "";
+      top.innerHTML = `<span class="batch-job-title">#${idx + 1} ${escapeHtml(job.short_title || "Шорт")}</span>${scHtml}<strong>${job.progress || 0}%</strong>`;
 
       const track = document.createElement("div");
       track.className = "progress-track";
@@ -2358,6 +2466,14 @@
     const uniqLabel = job.uniqualized ? "• уникализация" : "";
     els.outputMeta.textContent = `${job.aspect_ratio} • ${durLabel} ${subLabel} ${uniqLabel}`.replace(/\s+/g, " ").trim();
 
+    if (job.viral_metrics) {
+      const vm = job.viral_metrics;
+      els.outputViralBadge.textContent = `${vm.overall_score}/100 • ${vm.viral_probability}%`;
+      els.outputViralBadge.className = `grade-pill grade-${vm.grade || "A"}`;
+    } else {
+      els.outputViralBadge.classList.add("hidden");
+    }
+
     els.outputVideo.src = `${job.output_url}?t=${Date.now()}`;
     els.downloadLink.href = `${job.output_url}?download=1`;
     els.downloadLink.setAttribute("download", job.download_filename || `short_${job.job_id}.mp4`);
@@ -2412,79 +2528,128 @@
     downloadJobsZip(ids, "clippulse_all_shorts");
   });
 
+  function renderHistoryGrid() {
+    const sortBy = els.historySortSelect?.value || "date";
+    const items = [...state.historyItems];
+    if (sortBy === "score") {
+      items.sort((a, b) => (b.viral_metrics?.overall_score || 0) - (a.viral_metrics?.overall_score || 0));
+    }
+
+    els.historyCount.textContent = `${items.length} ролик(ов)`;
+    els.exportHistoryZipBtn.classList.toggle("hidden", items.length === 0);
+    els.historyEmpty.classList.toggle("hidden", items.length > 0);
+    els.historyGrid.innerHTML = "";
+
+    items.forEach((item) => {
+      const card = document.createElement("div");
+      card.className = "history-card";
+
+      const wrap = document.createElement("div");
+      wrap.className = "history-video-wrap";
+      const video = document.createElement("video");
+      video.src = item.output_url;
+      video.controls = true;
+      video.preload = "metadata";
+      wrap.appendChild(video);
+
+      const vm = item.viral_metrics;
+      if (vm) {
+        const sc = Math.round(vm.overall_score || 0);
+        const tier = sc >= 80 ? "tier-high" : sc >= 65 ? "tier-mid" : "tier-low";
+        const badge = document.createElement("div");
+        badge.className = `history-score-badge ${tier}`;
+        badge.textContent = `${sc}/100 • ${vm.grade || "A"}`;
+        badge.title = `${vm.verdict || ""} (шанс залёта ${vm.viral_probability || sc}%)`;
+        wrap.appendChild(badge);
+      }
+
+      const body = document.createElement("div");
+      body.className = "history-body";
+
+      const title = document.createElement("div");
+      title.className = "history-title";
+      title.textContent = item.short_title || item.video_title || "Короткое видео";
+
+      body.appendChild(title);
+
+      if (vm) {
+        const vline = document.createElement("div");
+        vline.className = "history-viral-line";
+        vline.textContent = `Шанс залёта: ${vm.viral_probability}% • ${vm.verdict}`;
+        body.appendChild(vline);
+
+        const mini = document.createElement("div");
+        mini.className = "history-mini-metrics";
+        mini.innerHTML =
+          `<span class="hm-pill">Хук ${vm.hook_score}</span>` +
+          `<span class="hm-pill">Интерес ${vm.interest_score}</span>` +
+          `<span class="hm-pill">Вовлеч. ${vm.engagement_score}</span>` +
+          `<span class="hm-pill">Удерж. ${vm.retention_score}</span>`;
+        body.appendChild(mini);
+      }
+
+      const meta = document.createElement("div");
+      meta.className = "history-meta";
+      const durTxt = item.duration ? `${item.duration.toFixed(1)} сек` : "";
+      const extra = [
+        item.burn_subtitles ? "субтитры" : "",
+        item.uniqualized ? "уникализация" : "",
+      ].filter(Boolean).join(" • ");
+      meta.textContent = `${item.aspect_ratio} • ${durTxt}${extra ? " • " + extra : ""}`;
+
+      const actions = document.createElement("div");
+      actions.className = "history-actions";
+
+      const dl = document.createElement("a");
+      dl.className = "btn btn-sm btn-secondary";
+      dl.href = `${item.output_url}?download=1`;
+      dl.setAttribute("download", item.download_filename || `short_${item.job_id}.mp4`);
+      dl.textContent = "Скачать MP4";
+
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "btn btn-sm btn-ghost";
+      del.textContent = "Удалить";
+      del.addEventListener("click", async () => {
+        await fetch(`/api/history/${item.job_id}`, { method: "DELETE" });
+        loadHistory();
+      });
+
+      actions.append(dl);
+      if (item.cover_url) {
+        const cov = document.createElement("a");
+        cov.className = "btn btn-sm btn-ghost";
+        cov.href = `${item.cover_url}?download=1`;
+        cov.title = "Скачать обложку JPG";
+        cov.textContent = "🖼️";
+        cov.style.flex = "0 0 auto";
+        actions.append(cov);
+      }
+      if (item.srt_url) {
+        const srtA = document.createElement("a");
+        srtA.className = "btn btn-sm btn-ghost";
+        srtA.href = `${item.srt_url}?download=1`;
+        srtA.title = "Скачать субтитры .SRT";
+        srtA.textContent = "📄";
+        srtA.style.flex = "0 0 auto";
+        actions.append(srtA);
+      }
+      actions.append(del);
+      body.append(meta, actions);
+      card.append(wrap, body);
+      els.historyGrid.appendChild(card);
+    });
+  }
+
+  els.historySortSelect.addEventListener("change", renderHistoryGrid);
+
   // ===== History =====
   async function loadHistory() {
     try {
       const resp = await fetch("/api/history");
       if (!resp.ok) return;
-      const items = await resp.json();
-      state.historyItems = items;
-      els.historyCount.textContent = `${items.length} ролик(ов)`;
-      els.exportHistoryZipBtn.classList.toggle("hidden", items.length === 0);
-      els.historyEmpty.classList.toggle("hidden", items.length > 0);
-      els.historyGrid.innerHTML = "";
-
-      items.forEach((item) => {
-        const card = document.createElement("div");
-        card.className = "history-card";
-
-        const wrap = document.createElement("div");
-        wrap.className = "history-video-wrap";
-        const video = document.createElement("video");
-        video.src = item.output_url;
-        video.controls = true;
-        video.preload = "metadata";
-        wrap.appendChild(video);
-
-        const body = document.createElement("div");
-        body.className = "history-body";
-
-        const title = document.createElement("div");
-        title.className = "history-title";
-        title.textContent = item.short_title || item.video_title || "Короткое видео";
-
-        const meta = document.createElement("div");
-        meta.className = "history-meta";
-        const durTxt = item.duration ? `${item.duration.toFixed(1)} сек` : "";
-        const extra = [
-          item.burn_subtitles ? "субтитры" : "",
-          item.uniqualized ? "уникализация" : "",
-        ].filter(Boolean).join(" • ");
-        meta.textContent = `${item.aspect_ratio} • ${durTxt}${extra ? " • " + extra : ""}`;
-
-        const actions = document.createElement("div");
-        actions.className = "history-actions";
-
-        const dl = document.createElement("a");
-        dl.className = "btn btn-sm btn-secondary";
-        dl.href = `${item.output_url}?download=1`;
-        dl.setAttribute("download", item.download_filename || `short_${item.job_id}.mp4`);
-        dl.textContent = "Скачать";
-
-        const del = document.createElement("button");
-        del.type = "button";
-        del.className = "btn btn-sm btn-ghost";
-        del.textContent = "Удалить";
-        del.addEventListener("click", async () => {
-          await fetch(`/api/history/${item.job_id}`, { method: "DELETE" });
-          loadHistory();
-        });
-
-        actions.append(dl);
-        if (item.cover_url) {
-          const cov = document.createElement("a");
-          cov.className = "btn btn-sm btn-ghost";
-          cov.href = `${item.cover_url}?download=1`;
-          cov.title = "Скачать обложку JPG";
-          cov.textContent = "🖼️";
-          cov.style.flex = "0 0 auto";
-          actions.append(cov);
-        }
-        actions.append(del);
-        body.append(title, meta, actions);
-        card.append(wrap, body);
-        els.historyGrid.appendChild(card);
-      });
+      state.historyItems = await resp.json();
+      renderHistoryGrid();
     } catch (_) {}
   }
 

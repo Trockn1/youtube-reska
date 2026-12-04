@@ -632,6 +632,18 @@ def test_local_upload_srt_zip_and_cookies_api(tmp_path: Path, monkeypatch):
                 "description": "Описание ролика",
                 "hashtags": ["#shorts", "#test"],
                 "pinned_comment": "Пишите мнение!",
+                "viral_metrics": {
+                    "overall_score": 88,
+                    "viral_probability": 81,
+                    "grade": "A",
+                    "verdict": "Сильный потенциал залёта ⚡",
+                    "hook_score": 90,
+                    "interest_score": 87,
+                    "engagement_score": 85,
+                    "retention_score": 89,
+                    "emotion_score": 84,
+                    "payoff_score": 86,
+                },
             },
             ensure_ascii=False,
         ),
@@ -649,7 +661,7 @@ def test_local_upload_srt_zip_and_cookies_api(tmp_path: Path, monkeypatch):
         assert any(n.endswith(".srt") for n in names)
         txt_name = next(n for n in names if n.endswith("_publish.txt"))
         pub_txt = zf.read(txt_name).decode("utf-8")
-        assert "Описание ролика" in pub_txt and "#shorts" in pub_txt
+        assert "Описание ролика" in pub_txt and "#shorts" in pub_txt and "88/100" in pub_txt
 
     # 3) Local video upload + media & thumb endpoints
     src = _create_synthetic_video(tmp_path / "local_demo.mp4", duration=4.0)

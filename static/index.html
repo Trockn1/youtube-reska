@@ -91,9 +91,9 @@
           <label class="inline-select">
             <span>Шортсов</span>
             <select id="shortsCount">
-              <option value="1" selected>1 ролик</option>
+              <option value="1">1 ролик</option>
               <option value="2">2 шортса</option>
-              <option value="3">3 шортса</option>
+              <option value="3" selected>3 шортса</option>
               <option value="4">4 шортса</option>
               <option value="5">5 шортсов</option>
             </select>
@@ -122,9 +122,16 @@
           </label>
 
           <button id="analyzeBtn" type="submit" class="btn btn-primary">
-            <span class="btn-label">Анализировать видео</span>
+            <span class="btn-label">🚀 Найти, оценить и нарезать MP4</span>
             <span class="spinner hidden" id="analyzeSpinner"></span>
           </button>
+        </div>
+
+        <div class="auto-cut-bar">
+          <label class="uniq-check auto-cut-check">
+            <input type="checkbox" id="autoRenderToggle" checked />
+            <span><strong>Автоматически вырезать и собрать готовые MP4</strong> — сразу после анализа и оценки (0–100)</span>
+          </label>
         </div>
 
         <div id="customPromptRow" class="custom-prompt-row hidden">
@@ -728,7 +735,10 @@
           <!-- Ready Output Preview -->
           <div id="outputPreviewBox" class="output-box hidden">
             <div class="output-head">
-              <span class="badge badge-success">Готово</span>
+              <div class="output-head-left">
+                <span class="badge badge-success">Готово</span>
+                <span id="outputViralBadge" class="grade-pill grade-A hidden">0/100</span>
+              </div>
               <span id="outputMeta" class="output-meta">9:16 • 45 сек</span>
             </div>
             <div id="playerFrame" class="player-frame vertical">
@@ -754,8 +764,15 @@
     <!-- History of Created Videos -->
     <section id="historySection" class="history-section">
       <div class="section-head">
-        <h2>Готовые видео</h2>
+        <h2>Готовые видео и их оценки</h2>
         <div class="section-head-right">
+          <label class="inline-select inline-select-sm">
+            <span>Сортировка</span>
+            <select id="historySortSelect">
+              <option value="date" selected>Сначала новые</option>
+              <option value="score">🔥 По баллу (100 → 0)</option>
+            </select>
+          </label>
           <span id="historyCount" class="muted">0 роликов</span>
           <button id="exportHistoryZipBtn" type="button" class="btn btn-sm btn-secondary hidden">📦 Скачать всё в ZIP</button>
         </div>
