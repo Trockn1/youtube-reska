@@ -14,11 +14,13 @@ from fastapi.testclient import TestClient
 from backend.analyzer import (
     _extract_interaction_text,
     analyze_locally,
+    compute_local_viral_metrics,
     normalize_gemini_model,
 )
 from backend.main import _build_content_disposition, app
 from backend.models import (
     DEFAULT_GEMINI_MODEL,
+    ClipSegment,
     HeatmapPoint,
     RenderClipInput,
     TranscriptCue,
@@ -692,3 +694,83 @@ def test_cover_image_generation_e2e(tmp_path: Path):
     assert cover.stat().st_size > 5_000
     # JPEG magic bytes
     assert cover.read_bytes()[:2] == b"\xff\xd8"
+
+
+def test_viral_score_engine_and_api_endpoint():
+    video = VideoMeta(
+        video_id="viral01",
+        url="https://www.youtube.com/watch?v=viral01",
+        title="Главная ошибка бизнеса за 100000 долларов",
+        channel="ProChannel",
+        duration=300.0,
+        thumbnail="",
+        has_transcript=True,
+        has_heatmap=True,
+    )
+    strong_transcript = [
+        TranscriptCue(start=10.0, end=14.0, text="Почему 90% людей совершают эту роковую ошибку? Шок!"),
+        TranscriptCue(start=14.1, end=24.0, text="На самом деле главный секрет денег работает совсем иначе, представьте результат."),
+        TranscriptCue(start=24.1, end=36.0, text="Вот главное правило и вывод: никогда не повторяйте этот миф, это решение спасает миллион!"),
+    ]
+    weak_transcript = [
+        TranscriptCue(start=100.0, end=104.0, text="Всем привет ребята, в этом видео мы просто немного поболтаем"),
+        TranscriptCue(start=104.1, end=112.0, text="Подписывайтесь на канал, ставьте лайк и жмите колокольчик, ссылка в описании"),
+    ]
+    heatmap = [
+        HeatmapPoint(start_time=10.0, end_time=38.0, value=0.95),
+        HeatmapPoint(start_time=100.0, end_time=115.0, value=0.12),
+    ]
+
+    strong_clip = [ClipSegment(id="c1", start=10.0, end=36.0, title="Хук", reason="Топ", score=92)]
+    weak_clip = [ClipSegment(id="c2", start=100.0, end=112.0, title="Интро", reason="Слабо", score=50)]
+
+    strong_vm = compute_local_viral_metrics(
+        video=video,
+        clips=strong_clip,
+        transcript=strong_transcript,
+        heatmap=heatmap,
+        short_title="Почему 90% теряют деньги?",
+        burn_subtitles=True,
+        remove_silence=True,
+        crop_mode="smart",
+    )
+    weak_vm = compute_local_viral_metrics(
+        video=video,
+        clips=weak_clip,
+        transcript=weak_transcript,
+        heatmap=heatmap,
+        short_title="Всем привет",
+        burn_subtitles=False,
+        remove_silence=False,
+        crop_mode="crop",
+    )
+
+    assert 0 <= weak_vm.overall_score < strong_vm.overall_score <= 100
+    assert strong_vm.overall_score >= 82
+    assert weak_vm.overall_score <= 60
+    assert strong_vm.hook_score > weak_vm.hook_score
+    assert strong_vm.viral_probability > weak_vm.viral_probability
+    assert len(strong_vm.strengths) >= 1
+    assert len(weak_vm.improvements) >= 1
+
+    # Verify /api/score endpoint
+    client = TestClient(app)
+    resp = client.post(
+        "/api/score",
+        json={
+            "video": video.model_dump(),
+            "short_title": "Почему 90% теряют деньги?",
+            "clips": [c.model_dump() for c in strong_clip],
+            "transcript": [t.model_dump() for t in strong_transcript],
+            "heatmap": [h.model_dump() for h in heatmap],
+            "burn_subtitles": True,
+            "remove_silence": True,
+            "crop_mode": "smart",
+            "mode": "local",
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["overall_score"] == strong_vm.overall_score
+    assert 1 <= data["viral_probability"] <= 99
+    assert data["grade"] in ("S", "A", "B", "C", "D")

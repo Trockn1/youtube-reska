@@ -17,6 +17,7 @@ from .models import (
     ShortPack,
     TranscriptCue,
     VideoMeta,
+    ViralMetrics,
 )
 
 
@@ -45,6 +46,333 @@ PENALTY_PHRASES = (
     "link in the description", "promo code", "patreon", "merch", "thanks for watching",
     "see you in the next", "увидимся в следующем",
 )
+
+BORING_INTRO_PHRASES = (
+    "всем привет", "привет всем", "привет ребята", "здравствуйте", "добрый день",
+    "добро пожаловать", "в этом видео мы", "сегодня мы поговорим", "с вами снова",
+    "hello everyone", "hey guys", "welcome back", "in this video", "today we are going",
+    "вітаю", "привіт друзі",
+)
+
+EMOTION_WORDS = {
+    "шок", "удивительно", "невероятно", "жесть", "страшно", "смешно", "офигеть",
+    "провал", "победа", "безумие", "катастрофа", "гениально", "опасно", "боль",
+    "слёзы", "шок", "восторг", "секрет", "обман", "ловушка", "правда", "миф",
+    "insane", "crazy", "shocking", "unbelievable", "terrible", "amazing", "disaster",
+    "genius", "dangerous", "fail", "brutal", "wild", "wtf",
+}
+
+ENGAGEMENT_WORDS = {
+    "почему", "зачем", "ошибка", "ошибки", "миф", "спорно", "совет", "лайфхак",
+    "правило", "никогда", "всегда", "лучший", "худший", "топ", "деньги", "стоит",
+    "представьте", "согласны", "выбор", "способ", "секрет",
+    "why", "mistake", "myth", "tip", "hack", "rule", "never", "always", "best",
+    "worst", "money", "opinion", "debate", "agree", "imagine",
+}
+
+PAYOFF_WORDS = {
+    "итог", "вывод", "поэтому", "результат", "решение", "главное", "в итоге",
+    "оказывается", "на самом деле", "вот почему", "запомните", "ответ",
+    "result", "conclusion", "solution", "lesson", "key", "that's why", "turns out",
+    "actually", "remember", "answer",
+}
+
+
+def _clamp_score(val: float, lo: int = 0, hi: int = 100) -> int:
+    return max(lo, min(hi, int(round(val))))
+
+
+def _score_to_grade_verdict_prob(score: int) -> tuple[str, str, int]:
+    s = _clamp_score(score, 0, 100)
+    if s >= 90:
+        return "S", "Высокий шанс залёта 🔥", min(97, 84 + int((s - 90) * 1.2))
+    if s >= 78:
+        return "A", "Сильный потенциал залёта ⚡", 68 + int((s - 78) * 1.3)
+    if s >= 64:
+        return "B", "Хороший ролик — можно усилить 👍", 46 + int((s - 64) * 1.5)
+    if s >= 50:
+        return "C", "Средний потенциал — нужен сильнее хук ⚠️", 26 + int((s - 50) * 1.4)
+    return "D", "Низкий шанс залёта — лучше пересобрать", max(8, int(s * 0.5))
+
+
+def _text_in_range(transcript: list[TranscriptCue], start: float, end: float) -> str:
+    if not transcript or end <= start:
+        return ""
+    return " ".join(c.text for c in transcript if c.end > start and c.start < end).strip()
+
+
+def compute_local_viral_metrics(
+    video: VideoMeta,
+    clips: list[ClipSegment],
+    transcript: list[TranscriptCue],
+    heatmap: list[HeatmapPoint],
+    short_title: str = "",
+    burn_subtitles: bool = True,
+    remove_silence: bool = False,
+    crop_mode: str = "smart",
+    aspect_ratio: str = "9:16",
+) -> ViralMetrics:
+    """
+    Deterministic multi-factor 0..100 viral score engine evaluating Hook, Interest,
+    Engagement, Retention/Pacing, Emotion, and Payoff/Loop + actionable tips.
+    """
+    active = [c for c in clips if c.enabled and c.end > c.start + 0.3]
+    if not active:
+        return ViralMetrics(
+            overall_score=10,
+            viral_probability=8,
+            grade="D",
+            verdict="Нет выбранных фрагментов",
+            hook_score=0,
+            interest_score=0,
+            engagement_score=0,
+            retention_score=0,
+            emotion_score=0,
+            payoff_score=0,
+            strengths=[],
+            improvements=["Добавьте хотя бы один фрагмент для оценки."],
+            scored_by="local",
+        )
+
+    total_dur = sum(c.end - c.start for c in active)
+    full_text = " ".join(_text_in_range(transcript, c.start, c.end) for c in active).strip()
+    lower_full = full_text.lower()
+    all_words = re.findall(r"[\wа-яА-ЯёЁіїєґІЇЄҐ']+", lower_full)
+    wps = len(all_words) / max(1.0, total_dur) if all_words else 0.0
+
+    # Opening 4.5s hook window
+    first_clip = active[0]
+    hook_end = min(first_clip.end, first_clip.start + 4.5)
+    hook_text = _text_in_range(transcript, first_clip.start, hook_end)
+    hook_lower = hook_text.lower()
+    hook_words_list = re.findall(r"[\wа-яА-ЯёЁіїєґІЇЄҐ']+", hook_lower)
+
+    # Ending 25% payoff window
+    last_clip = active[-1]
+    tail_span = max(3.5, (last_clip.end - last_clip.start) * 0.35)
+    tail_text = _text_in_range(transcript, max(last_clip.start, last_clip.end - tail_span), last_clip.end)
+    tail_lower = tail_text.lower()
+    tail_words = re.findall(r"[\wа-яА-ЯёЁіїєґІЇЄҐ']+", tail_lower)
+
+    # Heatmap average across active clips
+    hm_vals = [_heatmap_score(heatmap, c.start, c.end) for c in active]
+    avg_hm = sum(hm_vals) / len(hm_vals) if hm_vals else 0.0
+    peak_hm = max(hm_vals) if hm_vals else 0.0
+
+    has_boring_intro = any(p in hook_lower for p in BORING_INTRO_PHRASES)
+    has_cta_penalty = any(p in lower_full for p in PENALTY_PHRASES)
+
+    # 1) Hook Score (0-100)
+    hook_score = 58.0
+    if hook_words_list:
+        hook_triggers = sum(1 for w in hook_words_list if w in HOOK_WORDS)
+        hook_score += min(20.0, hook_triggers * 8.0)
+        if "?" in hook_text or "!" in hook_text:
+            hook_score += 9.0
+        if re.search(r"\b\d+[.,]?\d*%?\b", hook_text):
+            hook_score += 7.0
+        if len(hook_words_list) >= 6:
+            hook_score += 6.0  # speech starts immediately without dead air
+        elif len(hook_words_list) <= 2:
+            hook_score -= 12.0
+    else:
+        # No transcript -> lean on heatmap at opening
+        hook_score = 54.0 + peak_hm * 28.0
+    if has_boring_intro:
+        hook_score -= 22.0
+    if short_title and 10 <= len(short_title.strip()) <= 58:
+        hook_score += 4.0
+
+    # 2) Audience Interest Score (0-100)
+    interest_score = 56.0
+    if heatmap:
+        interest_score = 46.0 + avg_hm * 34.0 + peak_hm * 18.0
+    if all_words:
+        info_hits = sum(1 for w in all_words if w in HOOK_WORDS)
+        num_hits = len(re.findall(r"\b\d+[.,]?\d*%?\b", full_text))
+        interest_score += min(18.0, info_hits * 2.8) + min(10.0, num_hits * 3.5)
+    if not heatmap and not all_words:
+        interest_score = 55.0
+
+    # 3) Engagement Score (0-100)
+    engagement_score = 54.0
+    if all_words:
+        eng_hits = sum(1 for w in all_words if w in ENGAGEMENT_WORDS)
+        q_marks = full_text.count("?")
+        engagement_score += min(24.0, eng_hits * 4.2) + min(14.0, q_marks * 6.5)
+        if any(p in lower_full for p in ("на самом деле", "оказывается", "главная ошибка", "никогда не", "actually", "never")):
+            engagement_score += 8.0
+    else:
+        engagement_score = 52.0 + avg_hm * 22.0
+    if has_cta_penalty:
+        engagement_score -= 14.0
+
+    # 4) Retention & Pacing Score (0-100)
+    retention_score = 60.0
+    if 22.0 <= total_dur <= 52.0:
+        retention_score += 14.0
+    elif 14.0 <= total_dur < 22.0 or 52.0 < total_dur <= 59.0:
+        retention_score += 7.0
+    else:
+        retention_score -= 8.0
+
+    if all_words:
+        if 2.1 <= wps <= 3.8:
+            retention_score += 12.0
+        elif 1.5 <= wps < 2.1 or 3.8 < wps <= 4.5:
+            retention_score += 5.0
+        else:
+            retention_score -= 7.0
+    if burn_subtitles and bool(transcript):
+        retention_score += 7.0
+    elif not transcript:
+        retention_score -= 8.0
+    if remove_silence:
+        retention_score += 5.0
+    if aspect_ratio == "9:16" and crop_mode in ("smart", "split"):
+        retention_score += 4.0
+    if 2 <= len(active) <= 3:
+        retention_score += 3.0
+
+    # 5) Emotion Score (0-100)
+    emotion_score = 55.0
+    if all_words:
+        emo_hits = sum(1 for w in all_words if w in EMOTION_WORDS)
+        exclam = full_text.count("!") + full_text.count("?")
+        emotion_score += min(26.0, emo_hits * 7.5) + min(15.0, exclam * 3.5)
+    else:
+        emotion_score = 54.0 + peak_hm * 24.0
+
+    # 6) Payoff / Ending Score (0-100)
+    payoff_score = 62.0
+    if tail_words:
+        pay_hits = sum(1 for w in tail_words if w in PAYOFF_WORDS)
+        payoff_score += min(22.0, pay_hits * 8.0)
+        if tail_text.rstrip().endswith((".", "!", "?")):
+            payoff_score += 8.0
+    if has_cta_penalty:
+        payoff_score -= 22.0
+    if total_dur >= 18.0:
+        payoff_score += 4.0
+
+    hook_i = _clamp_score(hook_score, 15, 99)
+    interest_i = _clamp_score(interest_score, 15, 99)
+    engagement_i = _clamp_score(engagement_score, 15, 99)
+    retention_i = _clamp_score(retention_score, 15, 99)
+    emotion_i = _clamp_score(emotion_score, 15, 99)
+    payoff_i = _clamp_score(payoff_score, 15, 99)
+
+    overall = _clamp_score(
+        0.24 * hook_i
+        + 0.20 * interest_i
+        + 0.18 * engagement_i
+        + 0.18 * retention_i
+        + 0.10 * emotion_i
+        + 0.10 * payoff_i,
+        10,
+        100,
+    )
+    grade, verdict, prob = _score_to_grade_verdict_prob(overall)
+
+    strengths: list[str] = []
+    improvements: list[str] = []
+
+    if hook_i >= 78:
+        strengths.append("Сильный старт (0–3 сек) сразу цепляет внимание")
+    elif has_boring_intro:
+        improvements.append("В начале есть приветствие/разгон — сдвиньте старт на +2–3 сек сразу к сути")
+    else:
+        improvements.append("Усильте первые 3 секунды: начните с вопроса, интриги или верхнего заголовка-хука")
+
+    if heatmap and peak_hm >= 0.6:
+        strengths.append(f"Попадание в пик пересмотров YouTube ({int(peak_hm * 100)}%)")
+    if engagement_i >= 76:
+        strengths.append("Высокий потенциал комментариев и сохранений")
+    elif engagement_i < 66:
+        improvements.append("Добавьте провокационный вопрос в закреплённый комментарий для комментариев")
+
+    if retention_i >= 80:
+        strengths.append(f"Отличный темп и хронометраж ({total_dur:.0f} сек) для Shorts")
+    if not transcript:
+        improvements.append("Распознайте речь через Whisper — субтитры поднимают удержание на 25–40%")
+    elif not remove_silence and total_dur > 42:
+        improvements.append("Включите «Автовырезание пауз (Jump-Cut)», чтобы ускорить динамику речи")
+
+    if has_cta_penalty:
+        improvements.append("В нарезке найдены фразы про подписку/рекламу — лучше обрезать этот кусок")
+    if emotion_i >= 78 and len(strengths) < 3:
+        strengths.append("Яркий эмоциональный заряд и контраст")
+    if payoff_i >= 78 and len(strengths) < 3:
+        strengths.append("Чёткая концовка/вывод — зрители досмотрят до конца")
+    elif payoff_i < 65 and len(improvements) < 3:
+        improvements.append("Подрежьте финал так, чтобы ролик заканчивался на сильной фразе или панчлайне")
+
+    if not strengths:
+        strengths.append("Ролик укладывается в формат коротких видео до 60 сек")
+    if not improvements:
+        improvements.append("Попробуйте стиль «Hormozi Pop» и Умный трекинг лица для максимального CTR")
+
+    return ViralMetrics(
+        overall_score=overall,
+        viral_probability=prob,
+        grade=grade,
+        verdict=verdict,
+        hook_score=hook_i,
+        interest_score=interest_i,
+        engagement_score=engagement_i,
+        retention_score=retention_i,
+        emotion_score=emotion_i,
+        payoff_score=payoff_i,
+        strengths=strengths[:3],
+        improvements=improvements[:3],
+        scored_by="local",
+    )
+
+
+def _parse_ai_viral_metrics(raw: object, fallback: ViralMetrics) -> ViralMetrics:
+    if not isinstance(raw, dict):
+        return fallback
+    try:
+        hook = _clamp_score(float(raw.get("hook_score", fallback.hook_score)))
+        interest = _clamp_score(float(raw.get("interest_score", fallback.interest_score)))
+        engagement = _clamp_score(float(raw.get("engagement_score", fallback.engagement_score)))
+        retention = _clamp_score(float(raw.get("retention_score", fallback.retention_score)))
+        emotion = _clamp_score(float(raw.get("emotion_score", fallback.emotion_score)))
+        payoff = _clamp_score(float(raw.get("payoff_score", fallback.payoff_score)))
+
+        overall_raw = raw.get("overall_score")
+        overall = (
+            _clamp_score(float(overall_raw))
+            if overall_raw is not None
+            else _clamp_score(
+                0.24 * hook + 0.20 * interest + 0.18 * engagement + 0.18 * retention + 0.10 * emotion + 0.10 * payoff
+            )
+        )
+        grade, default_verdict, default_prob = _score_to_grade_verdict_prob(overall)
+        prob_raw = raw.get("viral_probability")
+        prob = _clamp_score(float(prob_raw), 1, 99) if prob_raw is not None else default_prob
+        verdict = str(raw.get("verdict") or default_verdict).strip()[:80]
+        strengths = [str(x).strip() for x in (raw.get("strengths") or []) if str(x).strip()][:3] or fallback.strengths
+        improvements = (
+            [str(x).strip() for x in (raw.get("improvements") or []) if str(x).strip()][:3] or fallback.improvements
+        )
+        return ViralMetrics(
+            overall_score=overall,
+            viral_probability=prob,
+            grade=grade,
+            verdict=verdict,
+            hook_score=hook,
+            interest_score=interest,
+            engagement_score=engagement,
+            retention_score=retention,
+            emotion_score=emotion,
+            payoff_score=payoff,
+            strengths=strengths,
+            improvements=improvements,
+            scored_by="ai",
+        )
+    except Exception:
+        return fallback
 
 LEGACY_MODEL_PREFIXES = ("gemini-2.5", "gemini-2.0", "gemini-1.5", "gemini-1.0")
 
@@ -255,6 +583,38 @@ def _build_local_publishing_pack(
     return desc.strip(), tags[:7], pinned
 
 
+def _viral_metrics_json_schema() -> dict:
+    return {
+        "type": "object",
+        "properties": {
+            "overall_score": {"type": "integer"},
+            "viral_probability": {"type": "integer"},
+            "verdict": {"type": "string"},
+            "hook_score": {"type": "integer"},
+            "interest_score": {"type": "integer"},
+            "engagement_score": {"type": "integer"},
+            "retention_score": {"type": "integer"},
+            "emotion_score": {"type": "integer"},
+            "payoff_score": {"type": "integer"},
+            "strengths": {"type": "array", "items": {"type": "string"}},
+            "improvements": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": [
+            "overall_score",
+            "viral_probability",
+            "verdict",
+            "hook_score",
+            "interest_score",
+            "engagement_score",
+            "retention_score",
+            "emotion_score",
+            "payoff_score",
+            "strengths",
+            "improvements",
+        ],
+    }
+
+
 def _build_gemini_response_schema() -> dict:
     return {
         "type": "object",
@@ -271,6 +631,7 @@ def _build_gemini_response_schema() -> dict:
                         "hashtags": {"type": "array", "items": {"type": "string"}},
                         "pinned_comment": {"type": "string"},
                         "score": {"type": "integer"},
+                        "viral_metrics": _viral_metrics_json_schema(),
                         "clips": {
                             "type": "array",
                             "items": {
@@ -286,7 +647,16 @@ def _build_gemini_response_schema() -> dict:
                             },
                         },
                     },
-                    "required": ["short_title", "summary", "description", "hashtags", "pinned_comment", "score", "clips"],
+                    "required": [
+                        "short_title",
+                        "summary",
+                        "description",
+                        "hashtags",
+                        "pinned_comment",
+                        "score",
+                        "viral_metrics",
+                        "clips",
+                    ],
                 },
             },
         },
@@ -365,7 +735,7 @@ async def analyze_with_gemini(
 3. Избегай рекламы, спонсорских вставок, «подписывайтесь на канал» и пустых пауз.
 4. Суммарная длительность фрагментов внутри одного ролика: от {max(12, max_total - 15)} до {max_total} секунд (если видео само короче {max_total} сек, верни 1 ролик с 1 фрагментом).
 5. Таймкоды start и end указывай в секундах (числа), строго в пределах от 0 до {video.duration:.1f}.
-6. Для каждого ролика напиши цепляющий short_title (до 60 символов), короткое описание (description), 4–7 релевантных хэштегов (hashtags, начиная с #) и вовлекающий закреплённый комментарий-вопрос (pinned_comment).
+6. Для каждого ролика напиши цепляющий short_title (до 60 символов), короткое описание (description), 4–7 релевантных хэштегов (hashtags, начиная с #), вовлекающий закреплённый комментарий-вопрос (pinned_comment) и подробную честную оценку потенциала залёта viral_metrics по 100-балльной шкале (где 100 — максимум): overall_score (0–100), viral_probability (вероятность залёта в %, 1–99), hook_score (сила первых 3 сек), interest_score (интерес аудитории), engagement_score (вовлечённость / комменты / репосты), retention_score (удержание и динамика), emotion_score (эмоциональный заряд), payoff_score (сильный финал/развязка), короткий verdict, 2–3 strengths и 2–3 конкретных совета improvements.
 7. Все тексты пиши на русском языке и верни строго валидный JSON по заданной схеме."""
 
     models_to_try = [model]
@@ -457,7 +827,6 @@ async def analyze_with_gemini(
         if not sanitized:
             continue
 
-        avg_score = int(round(sum(c.score for c in sanitized) / len(sanitized)))
         p_title = str(sh.get("short_title") or f"{video.title[:48]} #{idx + 1}").strip()[:72]
         fb_desc, fb_tags, fb_pin = _build_local_publishing_pack(p_title, video, sanitized, niche_preset=niche_preset)
         raw_tags = sh.get("hashtags")
@@ -466,21 +835,32 @@ async def analyze_with_gemini(
             if isinstance(raw_tags, list) and raw_tags
             else fb_tags
         )
+        local_vm = compute_local_viral_metrics(
+            video=video,
+            clips=sanitized,
+            transcript=transcript,
+            heatmap=heatmap,
+            short_title=p_title,
+        )
+        vm = _parse_ai_viral_metrics(sh.get("viral_metrics"), local_vm)
         packs.append(
             ShortPack(
                 pack_id=f"pack_{uuid.uuid4().hex[:6]}",
                 short_title=p_title,
                 summary=str(sh.get("summary") or f"Подборка #{idx + 1} лучших моментов.").strip(),
-                score=max(1, min(100, int(sh.get("score", avg_score)))),
+                score=vm.overall_score,
                 clips=sanitized,
                 description=str(sh.get("description") or fb_desc).strip(),
                 hashtags=tags,
                 pinned_comment=str(sh.get("pinned_comment") or fb_pin).strip(),
+                viral_metrics=vm,
             )
         )
 
     if not packs:
         raise RuntimeError("Не удалось извлечь корректные таймкоды из ответа ИИ.")
+
+    packs.sort(key=lambda p: p.score, reverse=True)
 
     overall_summary = str(
         data.get("overall_summary") or f"ИИ подготовил {len(packs)} вариант(ов) шортсов из «{video.title}»."
@@ -642,15 +1022,23 @@ def analyze_locally(
         short_title = video.title[:60]
         summary = f"Видео «{video.title}» уже короче {int(max_total)} сек — подготовлено к формату Shorts/Reels."
         desc, tags, pin = _build_local_publishing_pack(short_title, video, [clip], niche_preset=niche_preset)
+        vm = compute_local_viral_metrics(
+            video=video,
+            clips=[clip],
+            transcript=transcript,
+            heatmap=heatmap,
+            short_title=short_title,
+        )
         pack = ShortPack(
             pack_id=f"pack_{uuid.uuid4().hex[:6]}",
             short_title=short_title,
             summary=summary,
-            score=95,
+            score=vm.overall_score,
             clips=[clip],
             description=desc,
             hashtags=tags,
             pinned_comment=pin,
+            viral_metrics=vm,
         )
         return short_title, summary, [clip], [pack]
 
@@ -733,18 +1121,28 @@ def analyze_locally(
             p_title = f"{lead[:50]}" if len(lead) >= 12 else f"{video.title[:46]} — Ч.{pack_idx + 1}"
 
         desc, tags, pin = _build_local_publishing_pack(p_title, video, picked, niche_preset=niche_preset)
+        vm = compute_local_viral_metrics(
+            video=video,
+            clips=picked,
+            transcript=transcript,
+            heatmap=heatmap,
+            short_title=p_title,
+        )
         packs.append(
             ShortPack(
                 pack_id=f"pack_{uuid.uuid4().hex[:6]}",
                 short_title=p_title,
-                summary=f"Шорт #{pack_idx + 1}: {len(picked)} фрагм. ({pack_dur:.0f} сек) • оценка {pack_score}/100.",
-                score=pack_score,
+                summary=f"Шорт #{pack_idx + 1}: {len(picked)} фрагм. ({pack_dur:.0f} сек) • оценка {vm.overall_score}/100 ({vm.viral_probability}% шанс залёта).",
+                score=vm.overall_score,
                 clips=picked,
                 description=desc,
                 hashtags=tags,
                 pinned_comment=pin,
+                viral_metrics=vm,
             )
         )
+
+    packs.sort(key=lambda p: p.score, reverse=True)
 
     signals = []
     if heatmap:
@@ -852,3 +1250,102 @@ async def analyze_video(
         niche_preset=niche_preset,
     )
     return "local", notice, short_title, summary, clips, packs
+
+
+async def score_short_cut(
+    video: VideoMeta,
+    short_title: str,
+    clips: list[ClipSegment],
+    transcript: list[TranscriptCue],
+    heatmap: list[HeatmapPoint],
+    burn_subtitles: bool = True,
+    remove_silence: bool = False,
+    crop_mode: str = "smart",
+    aspect_ratio: str = "9:16",
+    mode: str = "auto",
+    gemini_api_key: Optional[str] = None,
+    gemini_model: str = DEFAULT_GEMINI_MODEL,
+) -> ViralMetrics:
+    """Evaluate any edited Short cut on a 0–100 viral scale (Gemini AI when available, else local engine)."""
+    local_vm = compute_local_viral_metrics(
+        video=video,
+        clips=clips,
+        transcript=transcript,
+        heatmap=heatmap,
+        short_title=short_title,
+        burn_subtitles=burn_subtitles,
+        remove_silence=remove_silence,
+        crop_mode=crop_mode,
+        aspect_ratio=aspect_ratio,
+    )
+
+    effective_key = (gemini_api_key or "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+    if mode not in ("auto", "ai") or not effective_key:
+        return local_vm
+
+    active = [c for c in clips if c.enabled and c.end > c.start + 0.3]
+    if not active:
+        return local_vm
+
+    resolved_model, _ = normalize_gemini_model(gemini_model)
+    total_dur = sum(c.end - c.start for c in active)
+    clip_lines = []
+    for idx, c in enumerate(active, start=1):
+        txt = _text_in_range(transcript, c.start, c.end) or c.excerpt or "(нет текста)"
+        hm = _heatmap_score(heatmap, c.start, c.end)
+        hm_txt = f" | YouTube Heatmap: {int(hm * 100)}%" if heatmap else ""
+        clip_lines.append(f"Фрагмент #{idx} [{c.start:.1f}–{c.end:.1f}s, {c.end - c.start:.1f}s{hm_txt}]: {txt}")
+    clips_block = "\n".join(clip_lines)
+
+    prompt = f"""Ты эксперт по алгоритмам YouTube Shorts / Reels / TikTok с опытом оценки удержания аудитории.
+Оцени эту конкретную нарезку строго и честно по шкале от 0 до 100 (где 100 — гарантированный виральный хит).
+
+Исходное видео: {video.title} ({video.channel})
+Заголовок шортса: {short_title or video.title}
+Длительность нарезки: {total_dur:.1f} сек | Формат: {aspect_ratio} ({crop_mode}) | Субтитры: {'Да' if burn_subtitles else 'Нет'} | Вырезание пауз: {'Да' if remove_silence else 'Нет'}
+
+Фрагменты и текст нарезки:
+{clips_block}
+
+Выставь честные баллы 0..100:
+- overall_score (итоговый балл 0–100)
+- viral_probability (вероятность залёта в %, 1–99)
+- hook_score (захват внимания в первые 3 сек)
+- interest_score (интерес и ценность темы)
+- engagement_score (потенциал комментариев, лайков, репостов)
+- retention_score (динамика, темп, досматриваемость)
+- emotion_score (эмоциональный отклик и драматургия)
+- payoff_score (сильная концовка / развязка / пересмотр)
+- verdict (короткий вердикт на русском до 60 символов)
+- strengths (2–3 сильные стороны на русском)
+- improvements (2–3 конкретных совета, как поднять балл на русском)
+
+Верни строго валидный JSON по схеме."""
+
+    try:
+        async with httpx.AsyncClient(timeout=35.0) as client:
+            resp = await client.post(
+                "https://generativelanguage.googleapis.com/v1/interactions",
+                headers={"Content-Type": "application/json", "x-goog-api-key": effective_key},
+                json={
+                    "model": resolved_model,
+                    "input": prompt,
+                    "store": False,
+                    "generation_config": {"temperature": 0.3},
+                    "response_format": {
+                        "type": "text",
+                        "mime_type": "application/json",
+                        "schema": _viral_metrics_json_schema(),
+                    },
+                },
+            )
+            if resp.status_code == 200:
+                raw_text = _extract_interaction_text(resp.json())
+                if raw_text:
+                    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip())
+                    parsed = json.loads(cleaned)
+                    return _parse_ai_viral_metrics(parsed, local_vm)
+    except Exception:
+        pass
+
+    return local_vm

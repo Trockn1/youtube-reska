@@ -172,6 +172,29 @@
     addPackBtn: $("addPackBtn"),
     batchRenderBtn: $("batchRenderBtn"),
 
+    viralScoreCard: $("viralScoreCard"),
+    viralRingProgress: $("viralRingProgress"),
+    viralScoreNumber: $("viralScoreNumber"),
+    viralGradeBadge: $("viralGradeBadge"),
+    viralProbBadge: $("viralProbBadge"),
+    viralSourceBadge: $("viralSourceBadge"),
+    viralVerdictText: $("viralVerdictText"),
+    rescoreShortBtn: $("rescoreShortBtn"),
+    vScoreHook: $("vScoreHook"),
+    vBarHook: $("vBarHook"),
+    vScoreInterest: $("vScoreInterest"),
+    vBarInterest: $("vBarInterest"),
+    vScoreEngagement: $("vScoreEngagement"),
+    vBarEngagement: $("vBarEngagement"),
+    vScoreRetention: $("vScoreRetention"),
+    vBarRetention: $("vBarRetention"),
+    vScoreEmotion: $("vScoreEmotion"),
+    vBarEmotion: $("vBarEmotion"),
+    vScorePayoff: $("vScorePayoff"),
+    vBarPayoff: $("vBarPayoff"),
+    viralStrengthsList: $("viralStrengthsList"),
+    viralImprovementsList: $("viralImprovementsList"),
+
     clipsCountBadge: $("clipsCountBadge"),
     subsCountBadge: $("subsCountBadge"),
     clipsTabPane: $("clipsTabPane"),
@@ -605,7 +628,112 @@
   });
   els.modalClearCacheBtn.addEventListener("click", handleClearCache);
 
-  // ===== Packs Bar =====
+  // ===== Packs Bar & Viral Score Dashboard =====
+  function scoreColor(val) {
+    if (val >= 85) return "#22c55e";
+    if (val >= 72) return "#38bdf8";
+    if (val >= 58) return "#a78bfa";
+    if (val >= 45) return "#f59e0b";
+    return "#ef4444";
+  }
+
+  function renderViralMetrics(vm) {
+    if (!vm) {
+      els.viralScoreCard.classList.add("hidden");
+      return;
+    }
+    els.viralScoreCard.classList.remove("hidden");
+
+    const score = Math.max(0, Math.min(100, Math.round(vm.overall_score || 0)));
+    const circ = 314.16;
+    const offset = circ * (1 - score / 100);
+    els.viralRingProgress.style.strokeDashoffset = offset.toFixed(2);
+    els.viralRingProgress.style.stroke = scoreColor(score);
+    els.viralScoreNumber.textContent = String(score);
+    els.viralScoreNumber.style.color = scoreColor(score);
+
+    const grade = vm.grade || (score >= 90 ? "S" : score >= 78 ? "A" : score >= 64 ? "B" : score >= 50 ? "C" : "D");
+    els.viralGradeBadge.textContent = `Ранг ${grade}`;
+    els.viralGradeBadge.className = `grade-pill grade-${grade}`;
+    els.viralProbBadge.textContent = `Вероятность залёта: ${vm.viral_probability || score}%`;
+    els.viralSourceBadge.textContent = vm.scored_by === "ai" ? "ИИ-оценка (Gemini 4)" : "Анализ по 6 факторам";
+    els.viralVerdictText.textContent = vm.verdict || "Потенциал нарезки";
+
+    const bars = [
+      [els.vScoreHook, els.vBarHook, vm.hook_score],
+      [els.vScoreInterest, els.vBarInterest, vm.interest_score],
+      [els.vScoreEngagement, els.vBarEngagement, vm.engagement_score],
+      [els.vScoreRetention, els.vBarRetention, vm.retention_score],
+      [els.vScoreEmotion, els.vBarEmotion, vm.emotion_score],
+      [els.vScorePayoff, els.vBarPayoff, vm.payoff_score],
+    ];
+    bars.forEach(([numEl, barEl, rawVal]) => {
+      const v = Math.max(0, Math.min(100, Math.round(rawVal || 0)));
+      numEl.textContent = `${v}/100`;
+      barEl.style.width = `${v}%`;
+      barEl.style.background = scoreColor(v);
+    });
+
+    els.viralStrengthsList.innerHTML = "";
+    (vm.strengths || []).forEach((s) => {
+      const li = document.createElement("li");
+      li.textContent = s;
+      els.viralStrengthsList.appendChild(li);
+    });
+
+    els.viralImprovementsList.innerHTML = "";
+    (vm.improvements || []).forEach((s) => {
+      const li = document.createElement("li");
+      li.textContent = s;
+      els.viralImprovementsList.appendChild(li);
+    });
+  }
+
+  async function rescoreActiveShort() {
+    if (!state.analysis) return;
+    saveCurrentPackState();
+    const origText = els.rescoreShortBtn.textContent;
+    els.rescoreShortBtn.disabled = true;
+    els.rescoreShortBtn.textContent = "Оцениваем...";
+
+    try {
+      const resp = await fetch("/api/score", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          video: state.analysis.video,
+          short_title: els.shortTitleInput.value.trim() || state.analysis.short_title,
+          clips: state.clips,
+          transcript: state.analysis.transcript || [],
+          heatmap: state.analysis.heatmap || [],
+          burn_subtitles: state.burnSubtitles,
+          remove_silence: state.removeSilence,
+          crop_mode: state.cropMode,
+          aspect_ratio: state.aspectRatio,
+          mode: els.analysisMode.value,
+          gemini_api_key: getSavedKey() || null,
+          gemini_model: getSavedModel(),
+        }),
+      });
+      if (!resp.ok) throw new Error("Не удалось пересчитать оценку.");
+      const vm = await resp.json();
+      const pack = state.packs[state.activePackIndex];
+      if (pack) {
+        pack.viral_metrics = vm;
+        pack.score = vm.overall_score;
+      }
+      renderViralMetrics(vm);
+      renderPacksBar();
+    } catch (err) {
+      showError(els.analyzeError, err.message);
+    } finally {
+      els.rescoreShortBtn.disabled = false;
+      els.rescoreShortBtn.textContent = origText;
+    }
+  }
+
+  els.rescoreShortBtn.addEventListener("click", rescoreActiveShort);
+
   function renderPacksBar() {
     els.packTabs.innerHTML = "";
     state.packs.forEach((pack, idx) => {
@@ -613,8 +741,10 @@
       btn.type = "button";
       btn.className = `pack-tab${idx === state.activePackIndex ? " active" : ""}`;
       const dur = (pack.clips || []).filter((c) => c.enabled !== false).reduce((s, c) => s + Math.max(0, c.end - c.start), 0);
-      btn.innerHTML = `<span>Шорт #${idx + 1}</span><span class="pack-score">${dur.toFixed(0)}с • ${pack.score || 85}</span>`;
-      btn.title = pack.short_title || `Шорт #${idx + 1}`;
+      const sc = pack.viral_metrics?.overall_score ?? pack.score ?? 75;
+      const tier = sc >= 80 ? "tier-high" : sc >= 65 ? "tier-mid" : "tier-low";
+      btn.innerHTML = `<span>Шорт #${idx + 1}</span><span class="pack-score ${tier}">${sc}/100 • ${dur.toFixed(0)}с</span>`;
+      btn.title = `${pack.short_title || `Шорт #${idx + 1}`} — оценка ${sc}/100`;
       btn.addEventListener("click", () => {
         saveCurrentPackState();
         state.activePackIndex = idx;
@@ -646,6 +776,11 @@
     renderTimeline();
     renderSubtitlesEditor();
     updateLivePreview();
+    if (pack.viral_metrics) {
+      renderViralMetrics(pack.viral_metrics);
+    } else {
+      rescoreActiveShort();
+    }
   }
 
   els.addPackBtn.addEventListener("click", () => {

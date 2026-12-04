@@ -19,7 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from .analyzer import analyze_video
+from .analyzer import analyze_video, score_short_cut
 from .models import (
     DEFAULT_GEMINI_MODEL,
     NICHE_PRESETS,
@@ -35,9 +35,11 @@ from .models import (
     ExportZipRequest,
     RenderJob,
     RenderRequest,
+    ScoreRequest,
     TranscribeJob,
     TranscribeRequest,
     VideoMeta,
+    ViralMetrics,
 )
 from .reframe_service import is_face_tracking_available
 from .renderer import (
@@ -409,6 +411,24 @@ async def api_analyze(req: AnalyzeRequest) -> AnalyzeResponse:
         chapters=chapters,
         transcript=transcript,
         whisper_available=is_whisper_available(),
+    )
+
+
+@app.post("/api/score", response_model=ViralMetrics)
+async def api_score_short(req: ScoreRequest) -> ViralMetrics:
+    return await score_short_cut(
+        video=req.video,
+        short_title=req.short_title,
+        clips=req.clips,
+        transcript=req.transcript,
+        heatmap=req.heatmap,
+        burn_subtitles=req.burn_subtitles,
+        remove_silence=req.remove_silence,
+        crop_mode=req.crop_mode,
+        aspect_ratio=req.aspect_ratio,
+        mode=req.mode,
+        gemini_api_key=req.gemini_api_key,
+        gemini_model=req.gemini_model,
     )
 
 

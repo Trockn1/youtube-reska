@@ -2371,3 +2371,209 @@ body {
   gap: 6px;
   flex: 1;
 }
+
+
+/* === Viral Score Dashboard (0–100) === */
+.viral-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  background: linear-gradient(135deg, rgba(25, 31, 46, 0.96), rgba(19, 23, 34, 0.98));
+  border: 1px solid rgba(124, 92, 255, 0.28);
+}
+
+.viral-main {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+
+.viral-ring-wrap {
+  position: relative;
+  width: 96px;
+  height: 96px;
+  flex-shrink: 0;
+}
+
+.viral-ring-svg {
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+}
+
+.viral-ring-bg {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.08);
+  stroke-width: 9;
+}
+
+.viral-ring-fg {
+  fill: none;
+  stroke: var(--success);
+  stroke-width: 9;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.5s ease, stroke 0.3s ease;
+}
+
+.viral-ring-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  line-height: 1.05;
+}
+
+.viral-ring-center strong {
+  font-size: 1.65rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.viral-ring-center span {
+  font-size: 0.68rem;
+  color: var(--text-muted);
+}
+
+.viral-summary-col {
+  flex: 1;
+  min-width: 220px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.viral-top-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.grade-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 7px;
+  font-size: 0.8rem;
+  font-weight: 800;
+}
+
+.grade-S { background: rgba(34, 197, 94, 0.22); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.5); }
+.grade-A { background: rgba(56, 189, 248, 0.2); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.45); }
+.grade-B { background: rgba(167, 139, 250, 0.2); color: #c4b5fd; border: 1px solid rgba(167, 139, 250, 0.45); }
+.grade-C { background: rgba(245, 158, 11, 0.2); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.45); }
+.grade-D { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.45); }
+
+.prob-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  background: rgba(255, 59, 92, 0.16);
+  color: #fda4af;
+  border: 1px solid rgba(255, 59, 92, 0.35);
+}
+
+.viral-verdict {
+  font-size: 1.05rem;
+  font-weight: 700;
+}
+
+.viral-bars-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.vbar-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.vbar-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.78rem;
+  color: #d6dceb;
+}
+
+.vbar-head strong {
+  font-variant-numeric: tabular-nums;
+  font-size: 0.82rem;
+}
+
+.vbar-track {
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.vbar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.45s ease, background 0.3s ease;
+}
+
+.viral-insights-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.viral-insight-box {
+  padding: 11px 13px;
+  border-radius: 11px;
+  background: rgba(11, 13, 19, 0.55);
+  border: 1px solid var(--border);
+}
+
+.viral-insight-title {
+  font-size: 0.78rem;
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+
+.viral-insight-box.strengths .viral-insight-title {
+  color: #86efac;
+}
+
+.viral-insight-box.improvements .viral-insight-title {
+  color: #fde68a;
+}
+
+.viral-insight-box ul {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.8rem;
+  color: #cfd6e6;
+}
+
+.pack-score.tier-high { background: rgba(34, 197, 94, 0.22); color: #86efac; }
+.pack-score.tier-mid { background: rgba(124, 92, 255, 0.24); color: #c4b5fd; }
+.pack-score.tier-low { background: rgba(245, 158, 11, 0.22); color: #fde68a; }
+
+@media (max-width: 920px) {
+  .viral-bars-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .viral-insights-grid {
+    grid-template-columns: 1fr;
+  }
+}

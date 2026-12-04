@@ -94,15 +94,47 @@ class ClipSegment(BaseModel):
     enabled: bool = True
 
 
+class ViralMetrics(BaseModel):
+    overall_score: int = Field(default=75, ge=0, le=100)
+    viral_probability: int = Field(default=68, ge=1, le=99)
+    grade: Literal["S", "A", "B", "C", "D"] = "B"
+    verdict: str = "Хороший потенциал"
+    hook_score: int = Field(default=75, ge=0, le=100)
+    interest_score: int = Field(default=75, ge=0, le=100)
+    engagement_score: int = Field(default=70, ge=0, le=100)
+    retention_score: int = Field(default=75, ge=0, le=100)
+    emotion_score: int = Field(default=70, ge=0, le=100)
+    payoff_score: int = Field(default=72, ge=0, le=100)
+    strengths: list[str] = Field(default_factory=list)
+    improvements: list[str] = Field(default_factory=list)
+    scored_by: Literal["ai", "local"] = "local"
+
+
 class ShortPack(BaseModel):
     pack_id: str
     short_title: str
     summary: str
-    score: int = Field(default=85, ge=1, le=100)
+    score: int = Field(default=85, ge=0, le=100)
     clips: list[ClipSegment] = Field(default_factory=list)
     description: str = ""
     hashtags: list[str] = Field(default_factory=list)
     pinned_comment: str = ""
+    viral_metrics: Optional[ViralMetrics] = None
+
+
+class ScoreRequest(BaseModel):
+    video: VideoMeta
+    short_title: str = ""
+    clips: list[ClipSegment]
+    transcript: list[TranscriptCue] = Field(default_factory=list)
+    heatmap: list[HeatmapPoint] = Field(default_factory=list)
+    burn_subtitles: bool = True
+    remove_silence: bool = False
+    crop_mode: str = "smart"
+    aspect_ratio: str = "9:16"
+    mode: Literal["auto", "ai", "local"] = "auto"
+    gemini_api_key: Optional[str] = None
+    gemini_model: str = DEFAULT_GEMINI_MODEL
 
 
 class AnalyzeRequest(BaseModel):

@@ -218,6 +218,72 @@
         </div>
       </div>
 
+      <!-- Viral Score & Retention Analytics Card (0-100) -->
+      <div id="viralScoreCard" class="card viral-card">
+        <div class="viral-main">
+          <div class="viral-ring-wrap">
+            <svg class="viral-ring-svg" viewBox="0 0 120 120" aria-hidden="true">
+              <circle class="viral-ring-bg" cx="60" cy="60" r="50"></circle>
+              <circle id="viralRingProgress" class="viral-ring-fg" cx="60" cy="60" r="50" stroke-dasharray="314.16" stroke-dashoffset="314.16"></circle>
+            </svg>
+            <div class="viral-ring-center">
+              <strong id="viralScoreNumber">0</strong>
+              <span>из 100</span>
+            </div>
+          </div>
+
+          <div class="viral-summary-col">
+            <div class="viral-top-badges">
+              <span id="viralGradeBadge" class="grade-pill grade-A">A</span>
+              <span id="viralProbBadge" class="prob-pill">Шанс залёта: 0%</span>
+              <span id="viralSourceBadge" class="badge">Анализ нарезки</span>
+            </div>
+            <h3 id="viralVerdictText" class="viral-verdict">Оценка потенциала ролика</h3>
+            <button id="rescoreShortBtn" type="button" class="btn btn-sm btn-secondary">
+              🔄 Пересчитать балл (0–100)
+            </button>
+          </div>
+        </div>
+
+        <div class="viral-bars-grid" id="viralBarsGrid">
+          <div class="vbar-item">
+            <div class="vbar-head"><span>🎯 Хук (0–3 сек)</span><strong id="vScoreHook">0</strong></div>
+            <div class="vbar-track"><div id="vBarHook" class="vbar-fill" style="width:0%"></div></div>
+          </div>
+          <div class="vbar-item">
+            <div class="vbar-head"><span>🔥 Интерес аудитории</span><strong id="vScoreInterest">0</strong></div>
+            <div class="vbar-track"><div id="vBarInterest" class="vbar-fill" style="width:0%"></div></div>
+          </div>
+          <div class="vbar-item">
+            <div class="vbar-head"><span>💬 Вовлечённость</span><strong id="vScoreEngagement">0</strong></div>
+            <div class="vbar-track"><div id="vBarEngagement" class="vbar-fill" style="width:0%"></div></div>
+          </div>
+          <div class="vbar-item">
+            <div class="vbar-head"><span>⏱️ Удержание и темп</span><strong id="vScoreRetention">0</strong></div>
+            <div class="vbar-track"><div id="vBarRetention" class="vbar-fill" style="width:0%"></div></div>
+          </div>
+          <div class="vbar-item">
+            <div class="vbar-head"><span>⚡ Эмоции</span><strong id="vScoreEmotion">0</strong></div>
+            <div class="vbar-track"><div id="vBarEmotion" class="vbar-fill" style="width:0%"></div></div>
+          </div>
+          <div class="vbar-item">
+            <div class="vbar-head"><span>🎬 Финал / развязка</span><strong id="vScorePayoff">0</strong></div>
+            <div class="vbar-track"><div id="vBarPayoff" class="vbar-fill" style="width:0%"></div></div>
+          </div>
+        </div>
+
+        <div class="viral-insights-grid">
+          <div class="viral-insight-box strengths">
+            <div class="viral-insight-title">✓ Что цепляет зрителя</div>
+            <ul id="viralStrengthsList"></ul>
+          </div>
+          <div class="viral-insight-box improvements">
+            <div class="viral-insight-title">↑ Как поднять оценку к 100</div>
+            <ul id="viralImprovementsList"></ul>
+          </div>
+        </div>
+      </div>
+
       <!-- 2-column Studio Grid -->
       <div class="studio-grid">
         <!-- Left: Clips & Subtitles Editor -->
