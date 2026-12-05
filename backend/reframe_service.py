@@ -151,8 +151,11 @@ def _compress_keyframes(points: list[tuple[float, float]], max_points: int = 20)
     return out
 
 
+_COVER_DETECTOR_CACHE: dict[tuple[int, int], object] = {}
+
+
 def detect_best_face_score_in_frame(frame_bgr) -> float:
-    """Return face prominence bonus (0.0 .. 1.0) for cover thumbnail selection."""
+    """Return face prominence bonus (0.0 .. 1.0) for cover thumbnail selection (caches YuNet detector)."""
     try:
         import cv2
     except Exception:
@@ -164,7 +167,11 @@ def detect_best_face_score_in_frame(frame_bgr) -> float:
         h, w = frame_bgr.shape[:2]
         proc_w = min(360, max(160, w))
         proc_h = max(90, int(round(h * (proc_w / max(1, w)))))
-        det = cv2.FaceDetectorYN.create(str(model_path), "", (proc_w, proc_h), score_threshold=0.55)
+        key = (proc_w, proc_h)
+        det = _COVER_DETECTOR_CACHE.get(key)
+        if det is None:
+            det = cv2.FaceDetectorYN.create(str(model_path), "", (proc_w, proc_h), score_threshold=0.55)
+            _COVER_DETECTOR_CACHE[key] = det
         faces = _detect_faces_yunet(det, frame_bgr, proc_w, proc_h)
         if not faces:
             return 0.0

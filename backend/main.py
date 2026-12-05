@@ -121,7 +121,7 @@ async def _no_cache_ui_assets(request, call_next):
 
 JOBS: dict[str, RenderJob] = {}
 JOBS_LOCK = threading.Lock()
-RENDER_SEMAPHORE = threading.Semaphore(2)
+RENDER_SEMAPHORE = threading.Semaphore(3)
 
 TRANSCRIBE_JOBS: dict[str, TranscribeJob] = {}
 TRANSCRIBE_LOCK = threading.Lock()
@@ -812,13 +812,20 @@ def _validate_render_clips(req: RenderRequest) -> list:
     return valid_clips
 
 
-def _run_render_pipeline(job_id: str, req: RenderRequest) -> None:
+def _run_render_pipeline(
+    job_id: str,
+    req: RenderRequest,
+    preloaded_sources: Optional[list[tuple[Path, float, float]]] = None,
+) -> None:
     with RENDER_SEMAPHORE:
         try:
             valid_clips = [c for c in req.clips if c.end > c.start + 0.3]
             _update_job(job_id, status="downloading", progress=5, stage="Подготовка медиафайлов...")
 
-            if req.source_type == "local":
+            if preloaded_sources is not None and len(preloaded_sources) == len(valid_clips):
+                clip_sources = preloaded_sources
+                _update_job(job_id, status="downloading", progress=46, stage="Медиа готовы из кэша...")
+            elif req.source_type == "local":
                 local_media = _find_uploaded_media(req.video_id)
                 if not local_media:
                     raise RuntimeError("Локальный видеофайл не найден.")
@@ -946,7 +953,12 @@ def _run_render_pipeline(job_id: str, req: RenderRequest) -> None:
             )
 
 
-def _enqueue_render_job(req: RenderRequest, batch_id: str | None = None, pack_id: str | None = None) -> RenderJob:
+def _enqueue_render_job(
+    req: RenderRequest,
+    batch_id: str | None = None,
+    pack_id: str | None = None,
+    preloaded_sources: Optional[list[tuple[Path, float, float]]] = None,
+) -> RenderJob:
     valid_clips = _validate_render_clips(req)
     req_clean = req.model_copy(update={"clips": valid_clips})
 
@@ -1008,7 +1020,11 @@ def _enqueue_render_job(req: RenderRequest, batch_id: str | None = None, pack_id
     with JOBS_LOCK:
         JOBS[job_id] = job
 
-    worker = threading.Thread(target=_run_render_pipeline, args=(job_id, req_clean), daemon=True)
+    worker = threading.Thread(
+        target=_run_render_pipeline,
+        args=(job_id, req_clean, preloaded_sources),
+        daemon=True,
+    )
     worker.start()
     return job
 
@@ -1818,31 +1834,54 @@ def _run_autopilot_pipeline(
             transcript=transcript,
             whisper_available=is_whisper_available(),
         )
-        _set_run(analysis=analysis_resp, progress=30, stage="Определение типа кадра (лица / анимация / подкаст)...")
+        _set_run(analysis=analysis_resp, progress=26, stage="Быстрая загрузка фрагментов (один проход для всех вариантов)...")
 
-        # Classify the actual scene framing profile on a sample clip (reusing cache so zero duplicate downloads!)
-        scene_profile = "wide"
-        try:
-            first_clip = packs[0].clips[0]
-            if local_media_path is not None:
-                probe = detect_scene_framing_profile(local_media_path, first_clip.start, min(first_clip.end, first_clip.start + 12.0))
-                scene_profile = probe["profile"]
-            else:
-                sample_sources = download_clips_media(
+        # Pre-fetch ALL clips across ALL packs ONCE so 3-5 Shorts share the exact same download with zero duplicate yt-dlp calls!
+        target_packs = packs[:5]
+        pack_clip_inputs: list[list[RenderClipInput]] = [
+            [RenderClipInput(start=c.start, end=c.end, title=c.title) for c in pk.clips if c.end > c.start + 0.3]
+            for pk in target_packs
+        ]
+        preloaded_by_pack: list[Optional[list[tuple[Path, float, float]]]] = [None] * len(target_packs)
+
+        if local_media_path is not None:
+            for pi, c_list in enumerate(pack_clip_inputs):
+                preloaded_by_pack[pi] = [(local_media_path, float(c.start), float(c.end)) for c in c_list]
+        else:
+            flat_clips = [c for c_list in pack_clip_inputs for c in c_list]
+            if flat_clips:
+                def _auto_dl_cb(pct: int, msg: str) -> None:
+                    mapped = int(26 + (max(0, min(50, pct)) / 50.0) * 14)
+                    _set_run(progress=mapped, stage=msg)
+
+                all_sources = download_clips_media(
                     url=video.url,
                     video_id=video.video_id,
-                    clips=[RenderClipInput(start=first_clip.start, end=first_clip.end, title=first_clip.title)],
+                    clips=flat_clips,
                     cache_dir=CACHE_DIR,
                     partial_download=True,
                     video_duration=video.duration,
+                    progress_cb=_auto_dl_cb,
                     cookies_browser=req.cookies_browser,
                     proxy_url=req.proxy_url,
                     cookies_file=cookies_file,
                 )
-                if sample_sources:
-                    sp, ss, se = sample_sources[0]
-                    probe = detect_scene_framing_profile(sp, ss, min(se, ss + 12.0))
-                    scene_profile = probe["profile"]
+                cursor_s = 0
+                for pi, c_list in enumerate(pack_clip_inputs):
+                    ln = len(c_list)
+                    preloaded_by_pack[pi] = all_sources[cursor_s : cursor_s + ln]
+                    cursor_s += ln
+
+        _set_run(progress=41, stage="Определение типа кадра (лица / анимация / подкаст)...")
+
+        # Classify the actual scene framing profile directly on the already-fetched first clip (zero extra download!)
+        scene_profile = "wide"
+        try:
+            first_srcs = preloaded_by_pack[0] or []
+            if first_srcs:
+                sp, ss, se = first_srcs[0]
+                probe = detect_scene_framing_profile(sp, ss, min(se, ss + 10.0), samples=4)
+                scene_profile = probe["profile"]
         except Exception:
             scene_profile = "wide"
 
@@ -1854,7 +1893,7 @@ def _run_autopilot_pipeline(
         run_seed = int(uuid.uuid4().hex[:6], 16)
 
         items: list[AutopilotItem] = []
-        for idx, pk in enumerate(packs[:5]):
+        for idx, pk in enumerate(target_packs):
             pkg = _choose_autopilot_packaging(
                 style=req.style,
                 scene_profile=scene_profile,
@@ -1884,7 +1923,7 @@ def _run_autopilot_pipeline(
                 short_title=pk.short_title or video.title,
                 source_type=video.source_type,
                 video_duration=video.duration,
-                clips=[RenderClipInput(start=c.start, end=c.end, title=c.title) for c in pk.clips],
+                clips=pack_clip_inputs[idx],
                 aspect_ratio="9:16",
                 crop_mode=pkg["crop_mode"],
                 burn_subtitles=bool(transcript),
@@ -1912,7 +1951,12 @@ def _run_autopilot_pipeline(
                 uniqualization=pkg["uniqualization"],
                 transcript=transcript,
             )
-            rj = _enqueue_render_job(r_req, batch_id=run_id, pack_id=pk.pack_id)
+            rj = _enqueue_render_job(
+                r_req,
+                batch_id=run_id,
+                pack_id=pk.pack_id,
+                preloaded_sources=preloaded_by_pack[idx],
+            )
             items.append(
                 AutopilotItem(
                     pack_id=pk.pack_id,

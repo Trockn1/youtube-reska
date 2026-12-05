@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
@@ -718,7 +719,6 @@ def _download_single_segment(
             ),
             "merge_output_format": "mp4",
             "download_ranges": download_range_func(None, [(r_start, r_end)]),
-            "force_keyframes_at_cuts": True,
             "outtmpl": outtmpl,
             "socket_timeout": 30,
         }
@@ -797,54 +797,69 @@ def download_clips_media(
 
     if should_partial:
         ranges = merge_clip_ranges(clips, video_duration=video_duration, pad_sec=2.0, merge_gap=6.0)
-        ffmpeg_exe = get_ffmpeg_exe()
-        seg_dir = cache_dir / "segments"
-        try:
-            seg_files: list[tuple[float, float, Path]] = []
-            keep_set: set[Path] = set()
-            for idx, (r_start, r_end) in enumerate(ranges):
+        # For medium-length videos (<= 15 min) with >= 3 ranges, downloading full video ONCE
+        # is much faster than spawning many separate yt-dlp segment processes and caches it for all Shorts!
+        prefer_full_once = video_duration is not None and video_duration <= 900.0 and len(ranges) >= 3
+        if not prefer_full_once:
+            ffmpeg_exe = get_ffmpeg_exe()
+            seg_dir = cache_dir / "segments"
+            try:
+                seg_results: dict[int, tuple[float, float, Path]] = {}
+                keep_set: set[Path] = set()
                 if progress_cb:
-                    pct = int(8 + (idx / max(1, len(ranges))) * 36)
-                    progress_cb(
-                        pct,
-                        f"Быстрое скачивание отрезка {idx + 1}/{len(ranges)} ({r_start:.0f}–{r_end:.0f} с)...",
-                    )
-                seg_path = _download_single_segment(
-                    url,
-                    safe_id,
-                    r_start,
-                    r_end,
-                    seg_dir,
-                    ffmpeg_exe,
-                    cookies_browser=cookies_browser,
-                    proxy_url=proxy_url,
-                    cookies_file=cookies_file,
-                )
-                seg_files.append((r_start, r_end, seg_path))
-                keep_set.add(seg_path)
+                    progress_cb(12, f"Параллельное скачивание {len(ranges)} отрезк(ов)...")
 
-            prune_cache(cache_dir, keep_paths=keep_set)
+                workers = max(1, min(3, len(ranges)))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    fut_map = {
+                        pool.submit(
+                            _download_single_segment,
+                            url,
+                            safe_id,
+                            r_start,
+                            r_end,
+                            seg_dir,
+                            ffmpeg_exe,
+                            cookies_browser=cookies_browser,
+                            proxy_url=proxy_url,
+                            cookies_file=cookies_file,
+                        ): (idx, r_start, r_end)
+                        for idx, (r_start, r_end) in enumerate(ranges)
+                    }
+                    done_n = 0
+                    for fut in as_completed(fut_map):
+                        idx, r_start, r_end = fut_map[fut]
+                        seg_path = fut.result()
+                        seg_results[idx] = (r_start, r_end, seg_path)
+                        keep_set.add(seg_path)
+                        done_n += 1
+                        if progress_cb:
+                            pct = int(12 + (done_n / max(1, len(ranges))) * 34)
+                            progress_cb(pct, f"Скачано отрезков: {done_n}/{len(ranges)}...")
 
-            mapped: list[tuple[Path, float, float]] = []
-            for c in clips:
-                cs, ce = float(c.start), float(c.end)
-                matched = None
-                for r_start, r_end, seg_path in seg_files:
-                    if cs >= r_start - 0.05 and ce <= r_end + 0.05:
-                        local_s = max(0.0, round(cs - r_start, 3))
-                        local_e = max(local_s + 0.3, round(ce - r_start, 3))
-                        matched = (seg_path, local_s, local_e)
-                        break
-                if matched is None:
-                    raise RuntimeError("Не удалось сопоставить клип со скачанным сегментом.")
-                mapped.append(matched)
+                seg_files = [seg_results[i] for i in range(len(ranges))]
+                prune_cache(cache_dir, keep_paths=keep_set)
 
-            if progress_cb:
-                progress_cb(46, f"Отрезки готовы ({len(ranges)} шт.) — запуск рендера...")
-            return mapped
-        except Exception:
-            if progress_cb:
-                progress_cb(10, "Переход на полное скачивание видео...")
+                mapped: list[tuple[Path, float, float]] = []
+                for c in clips:
+                    cs, ce = float(c.start), float(c.end)
+                    matched = None
+                    for r_start, r_end, seg_path in seg_files:
+                        if cs >= r_start - 0.05 and ce <= r_end + 0.05:
+                            local_s = max(0.0, round(cs - r_start, 3))
+                            local_e = max(local_s + 0.3, round(ce - r_start, 3))
+                            matched = (seg_path, local_s, local_e)
+                            break
+                    if matched is None:
+                        raise RuntimeError("Не удалось сопоставить клип со скачанным сегментом.")
+                    mapped.append(matched)
+
+                if progress_cb:
+                    progress_cb(46, f"Отрезки готовы ({len(ranges)} шт.) — запуск рендера...")
+                return mapped
+            except Exception:
+                if progress_cb:
+                    progress_cb(10, "Переход на полное скачивание видео...")
 
     full_path = download_video_cached(
         url=url,

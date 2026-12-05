@@ -1763,7 +1763,15 @@ def generate_satisfying_media(
     dt = 1.0 / fps
     video_out.parent.mkdir(parents=True, exist_ok=True)
 
-    enc = encoder_args or ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p"]
+    if encoder_args:
+        # Use fastest preset for intermediate physics pipe (re-encoded in main composite)
+        enc = list(encoder_args)
+        if "h264_nvenc" in enc and "-preset" in enc:
+            p_i = enc.index("-preset")
+            if p_i + 1 < len(enc):
+                enc[p_i + 1] = "p1"
+    else:
+        enc = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-pix_fmt", "yuv420p"]
     cmd = [
         ffmpeg_exe,
         "-y",
@@ -1788,23 +1796,26 @@ def generate_satisfying_media(
 
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdin is not None
-    glow_w, glow_h = max(32, width // 4), max(32, height // 4)
+    glow_w, glow_h = max(24, width // 6), max(24, height // 6)
     label = SATISFYING_MODES[resolved]["short"]
+    canvas = np.empty_like(base_bg)
+    glow = np.zeros((height, width, 3), dtype=np.uint8)
+    canvas_view = memoryview(canvas)
 
     try:
         for frame_idx in range(total_frames):
             sim.step(dt)
-            canvas = base_bg.copy()
-            glow = np.zeros((height, width, 3), dtype=np.uint8)
+            np.copyto(canvas, base_bg)
+            glow.fill(0)
             sim.render(canvas, glow, txt)
 
-            # Fast subtle neon bloom pass
+            # Fast in-place neon bloom pass (6x downscale -> 7x7 blur -> bilinear addWeighted)
             small_glow = cv2.resize(glow, (glow_w, glow_h), interpolation=cv2.INTER_AREA)
-            small_glow = cv2.GaussianBlur(small_glow, (9, 9), 0)
+            small_glow = cv2.GaussianBlur(small_glow, (7, 7), 0)
             bloom = cv2.resize(small_glow, (width, height), interpolation=cv2.INTER_LINEAR)
-            final_frame = cv2.addWeighted(canvas, 1.0, bloom, 0.42, 0)
+            cv2.addWeighted(canvas, 1.0, bloom, 0.42, 0, dst=canvas)
 
-            proc.stdin.write(final_frame.tobytes())
+            proc.stdin.write(canvas_view)
 
             if progress_cb and (frame_idx % 15 == 0 or frame_idx == total_frames - 1):
                 frac = (frame_idx + 1) / total_frames
