@@ -1403,3 +1403,76 @@ def test_autopilot_youtube_url_path_and_backend_contract_audit(tmp_path: Path, m
     assert len(final_run["items"]) == 1
     assert final_run["items"][0]["status"] == "done"
     assert (main_mod.OUTPUT_DIR / f"{final_run['items'][0]['job_id']}.mp4").exists()
+
+
+def test_download_clips_media_timeout_and_full_download_strategy(tmp_path: Path, monkeypatch):
+    import sys
+    import backend.youtube_service as ys
+
+    # 1) Smart full-download threshold: <= 30m or <= 45m with >= 2 ranges prefer single native chunked download
+    assert ys.should_prefer_full_download(2151.0, 8) is True
+    assert ys.should_prefer_full_download(600.0, 1) is True
+    # Very long 90-min podcast or single-clip 36-min cut still uses partial segment download
+    assert ys.should_prefer_full_download(5400.0, 3) is False
+    assert ys.should_prefer_full_download(2151.0, 1) is False
+
+    # 2) Hard wall-clock timeout in _download_single_segment kills stalled child process cleanly
+    t0 = time.monotonic()
+
+    class _SlowPopen(subprocess.Popen):
+        def __init__(self, cmd, **kwargs):
+            super().__init__([sys.executable, "-c", "import time; time.sleep(10)"], **kwargs)
+
+    monkeypatch.setattr(ys.subprocess, "Popen", _SlowPopen)
+    with pytest.raises(RuntimeError, match="Таймаут скачивания сегмента"):
+        ys._download_single_segment(
+            streams=[("https://example.invalid/v.mp4", "")],
+            safe_id="hangtest",
+            r_start=100.0,
+            r_end=120.0,
+            seg_dir=tmp_path / "segments",
+            ffmpeg_exe="ffmpeg",
+            hard_timeout_sec=1,
+        )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 4.5
+    assert list((tmp_path / "segments").glob("*.part.mp4")) == []
+
+    # 3) On partial download timeout/failure, download_clips_media immediately falls back to download_video_cached
+    fallback_mp4 = tmp_path / "fallback.mp4"
+    fallback_mp4.write_bytes(b"0" * 200_000)
+    called_full = {"count": 0}
+
+    monkeypatch.setattr(
+        ys,
+        "_extract_stream_sources",
+        lambda *a, **kw: ([("https://example.invalid/v.mp4", "")], None),
+    )
+
+    def _fail_segment(*a, **kw):
+        raise RuntimeError("Таймаут скачивания сегмента (25с).")
+
+    def _fake_full(*a, **kw):
+        called_full["count"] += 1
+        return fallback_mp4
+
+    monkeypatch.setattr(ys, "_download_single_segment", _fail_segment)
+    monkeypatch.setattr(ys, "download_video_cached", _fake_full)
+
+    clips = [
+        RenderClipInput(start=120.0, end=140.0),
+        RenderClipInput(start=900.0, end=925.0),
+    ]
+    progress_msgs: list[str] = []
+    res = ys.download_clips_media(
+        url="https://www.youtube.com/watch?v=longpodcast1",
+        video_id="longpodcast1",
+        clips=clips,
+        cache_dir=tmp_path / "cache",
+        partial_download=True,
+        video_duration=5400.0,
+        progress_cb=lambda pct, msg: progress_msgs.append(msg),
+    )
+    assert called_full["count"] == 1
+    assert res == [(fallback_mp4, 120.0, 140.0), (fallback_mp4, 900.0, 925.0)]
+    assert any("прямое скачивание" in m.lower() for m in progress_msgs)

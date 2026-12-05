@@ -16,7 +16,6 @@ from urllib.parse import urlparse
 import httpx
 import imageio_ffmpeg
 import yt_dlp
-from yt_dlp.utils import download_range_func
 
 from .models import (
     SUPPORTED_COOKIE_BROWSERS,
@@ -577,6 +576,16 @@ def inspect_local_video(
     )
 
 
+_VIDEO_FORMAT_SELECTOR = (
+    "bestvideo[height<=1080][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
+    "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
+    "best[height<=1080][ext=mp4]/"
+    "bestvideo[height<=1080]+bestaudio/best"
+)
+
+_DIRECT_FFMPEG_PROTOCOLS = {"http", "https", "m3u8", "m3u8_native"}
+
+
 def download_video_cached(
     url: str,
     video_id: str,
@@ -606,6 +615,8 @@ def download_video_cached(
         ffmpeg_exe = get_ffmpeg_exe()
         outtmpl = str(cache_dir / f"{safe_id}.%(ext)s")
 
+        stream_state = {"done_count": 0}
+
         def hook(d: dict[str, Any]) -> None:
             if not progress_cb:
                 return
@@ -613,34 +624,55 @@ def download_video_cached(
             if status == "downloading":
                 total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
                 downloaded = d.get("downloaded_bytes") or 0
+                speed = d.get("speed") or 0
+                speed_txt = f" • {speed / (1024 * 1024):.1f} МБ/с" if speed and speed > 0 else ""
+                is_audio_phase = stream_state["done_count"] >= 1
                 if total > 0:
-                    pct = int(min(45, max(5, (downloaded / total) * 40 + 5)))
-                    progress_cb(pct, f"Скачивание исходного видео ({int(downloaded / total * 100)}%)...")
+                    frac = max(0.0, min(1.0, downloaded / total))
+                    if is_audio_phase:
+                        pct = int(min(46, max(39, 39 + frac * 7)))
+                        progress_cb(pct, f"Скачивание аудиодорожки: {int(frac * 100)}%{speed_txt}...")
+                    else:
+                        pct = int(min(38, max(5, 5 + frac * 33)))
+                        progress_cb(pct, f"Скачивание видео: {int(frac * 100)}%{speed_txt}...")
                 else:
-                    progress_cb(15, "Скачивание исходного видео...")
+                    mb_done = downloaded / (1024 * 1024)
+                    label = "Скачивание аудио" if is_audio_phase else "Скачивание видео"
+                    progress_cb(40 if is_audio_phase else 15, f"{label} ({mb_done:.1f} МБ{speed_txt})...")
             elif status == "finished":
-                progress_cb(48, "Объединение видео и аудио дорожек...")
+                stream_state["done_count"] += 1
+                if stream_state["done_count"] == 1:
+                    progress_cb(39, "Видео скачано — загружаем аудиодорожку...")
+                else:
+                    progress_cb(48, "Объединение видео и аудио дорожек...")
 
         ydl_opts: dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
             "ffmpeg_location": ffmpeg_exe,
-            "format": (
-                "bestvideo[height<=1080][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
-                "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
-                "best[height<=1080][ext=mp4]/"
-                "bestvideo[height<=1080]+bestaudio/best"
-            ),
+            "format": _VIDEO_FORMAT_SELECTOR,
             "merge_output_format": "mp4",
             "outtmpl": outtmpl,
             "progress_hooks": [hook],
-            "socket_timeout": 30,
+            "socket_timeout": 20,
+            "retries": 3,
+            "fragment_retries": 3,
+            "concurrent_fragment_downloads": 4,
+            "http_chunk_size": 10 * 1024 * 1024,
         }
         _apply_ytdlp_auth_opts(ydl_opts, cookies_browser=cookies_browser, proxy_url=proxy_url, cookies_file=cookies_file)
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([url])
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([url])
+        except Exception:
+            for part_f in cache_dir.glob(f"{safe_id}*.part"):
+                try:
+                    part_f.unlink()
+                except OSError:
+                    pass
+            raise
 
         if target_mp4.exists() and target_mp4.stat().st_size > 100_000:
             return target_mp4
@@ -681,20 +713,108 @@ def merge_clip_ranges(
     return merged
 
 
-def _download_single_segment(
+def _format_ffmpeg_headers(headers: Optional[dict[str, Any]], cookies: Optional[str] = None) -> str:
+    hdrs: dict[str, str] = {}
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if k and v is not None:
+                # Avoid CRLF injection and skip Host/Range overrides
+                key_s = str(k).strip()
+                if key_s.lower() in {"host", "range", "content-length"}:
+                    continue
+                val_s = str(v).replace("\r", "").replace("\n", "").strip()
+                if val_s:
+                    hdrs[key_s] = val_s
+    if cookies and "Cookie" not in hdrs and "cookie" not in {k.lower() for k in hdrs}:
+        hdrs["Cookie"] = str(cookies).replace("\r", "").replace("\n", "").strip()
+    if not hdrs:
+        return ""
+    return "".join(f"{k}: {v}\r\n" for k, v in hdrs.items())
+
+
+def _extract_stream_sources(
     url: str,
+    cookies_browser: Optional[str] = None,
+    proxy_url: Optional[str] = None,
+    cookies_file: Optional[Path] = None,
+) -> Optional[tuple[list[tuple[str, str]], Optional[str]]]:
+    """
+    Resolve direct video/audio stream URLs ONCE via yt-dlp without downloading.
+    Returns ([(stream_url, ffmpeg_headers), ...], http_proxy_or_none) or None if direct FFmpeg seek is unsuitable.
+    """
+    eff_proxy = (proxy_url or os.environ.get("CLIPPULSE_PROXY", "")).strip()
+    http_proxy: Optional[str] = None
+    if eff_proxy:
+        if eff_proxy.startswith(("http://", "https://")):
+            http_proxy = eff_proxy
+        else:
+            # FFmpeg does not natively support SOCKS proxies; let yt-dlp full downloader handle it.
+            return None
+
+    ydl_opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+        "format": _VIDEO_FORMAT_SELECTOR,
+        "socket_timeout": 20,
+    }
+    _apply_ytdlp_auth_opts(ydl_opts, cookies_browser=cookies_browser, proxy_url=proxy_url, cookies_file=cookies_file)
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+
+    if not isinstance(info, dict):
+        return None
+
+    req_fmts = info.get("requested_formats")
+    raw_entries: list[dict[str, Any]]
+    if isinstance(req_fmts, list) and len(req_fmts) >= 1:
+        raw_entries = [f for f in req_fmts if isinstance(f, dict)]
+    elif info.get("url"):
+        raw_entries = [info]
+    else:
+        return None
+
+    base_headers = info.get("http_headers") if isinstance(info.get("http_headers"), dict) else {}
+    streams: list[tuple[str, str]] = []
+    for fmt in raw_entries[:2]:
+        s_url = str(fmt.get("url") or "").strip()
+        proto = str(fmt.get("protocol") or "https").lower()
+        if not s_url.startswith(("http://", "https://")):
+            return None
+        if proto not in _DIRECT_FFMPEG_PROTOCOLS:
+            return None
+        merged_hdrs = dict(base_headers)
+        if isinstance(fmt.get("http_headers"), dict):
+            merged_hdrs.update(fmt["http_headers"])
+        hdr_block = _format_ffmpeg_headers(merged_hdrs, cookies=fmt.get("cookies") or info.get("cookies"))
+        streams.append((s_url, hdr_block))
+
+    if not streams:
+        return None
+    return streams, http_proxy
+
+
+def _download_single_segment(
+    streams: list[tuple[str, str]],
     safe_id: str,
     r_start: float,
     r_end: float,
     seg_dir: Path,
     ffmpeg_exe: str,
-    cookies_browser: Optional[str] = None,
-    proxy_url: Optional[str] = None,
-    cookies_file: Optional[Path] = None,
+    http_proxy: Optional[str] = None,
+    cancel_event: Optional[threading.Event] = None,
+    rw_timeout_sec: int = 10,
+    hard_timeout_sec: Optional[int] = None,
 ) -> Path:
+    if cancel_event is not None and cancel_event.is_set():
+        raise RuntimeError("Скачивание сегмента отменено.")
+
     seg_dir.mkdir(parents=True, exist_ok=True)
     seg_key = f"{safe_id}_{int(round(r_start * 10))}_{int(round(r_end * 10))}"
     target_mp4 = seg_dir / f"{seg_key}.mp4"
+    temp_mp4 = seg_dir / f"{seg_key}.{threading.get_ident()}.part.mp4"
 
     lock = _get_lock(f"seg:{seg_key}")
     with lock:
@@ -705,51 +825,116 @@ def _download_single_segment(
                 pass
             return target_mp4
 
-        outtmpl = str(seg_dir / f"{seg_key}.%(ext)s")
-        ydl_opts: dict[str, Any] = {
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": True,
-            "ffmpeg_location": ffmpeg_exe,
-            "format": (
-                "bestvideo[height<=1080][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
-                "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
-                "best[height<=1080][ext=mp4]/"
-                "bestvideo[height<=1080]+bestaudio/best"
-            ),
-            "merge_output_format": "mp4",
-            "download_ranges": download_range_func(None, [(r_start, r_end)]),
-            "outtmpl": outtmpl,
-            "socket_timeout": 30,
-        }
-        _apply_ytdlp_auth_opts(ydl_opts, cookies_browser=cookies_browser, proxy_url=proxy_url, cookies_file=cookies_file)
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Скачивание сегмента отменено.")
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([url])
+        seg_dur = max(1.0, round(r_end - r_start, 2))
+        timeout_s = hard_timeout_sec if hard_timeout_sec is not None else max(18, min(60, int(seg_dur * 1.2) + 14))
 
-        candidate: Optional[Path] = None
-        if target_mp4.exists() and target_mp4.stat().st_size > 30_000:
-            candidate = target_mp4
-        else:
-            matches = sorted(seg_dir.glob(f"{seg_key}.*"), key=lambda p: p.stat().st_size, reverse=True)
-            for m in matches:
-                if m.suffix.lower() in {".mp4", ".mkv", ".webm"} and m.stat().st_size > 30_000:
-                    candidate = m
+        cmd: list[str] = [
+            ffmpeg_exe,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+        ]
+        for stream_url, hdr_block in streams:
+            cmd.extend([
+                "-rw_timeout",
+                str(max(5, rw_timeout_sec) * 1_000_000),
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_on_network_error",
+                "1",
+                "-reconnect_delay_max",
+                "3",
+                "-reconnect_max_retries",
+                "2",
+            ])
+            if http_proxy:
+                cmd.extend(["-http_proxy", http_proxy])
+            if hdr_block:
+                cmd.extend(["-headers", hdr_block])
+            cmd.extend(["-ss", f"{r_start:.2f}", "-t", f"{seg_dur:.2f}", "-i", stream_url])
+
+        if len(streams) >= 2:
+            cmd.extend(["-map", "0:v:0", "-map", "1:a:0?"])
+        cmd.extend(["-c", "copy", "-movflags", "+faststart", str(temp_mp4)])
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        deadline = time.monotonic() + timeout_s
+        stderr_text = ""
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    proc.kill()
+                    proc.wait(timeout=3)
+                    raise RuntimeError("Скачивание сегмента отменено.")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                    raise RuntimeError(f"Таймаут скачивания сегмента ({timeout_s}с).")
+                try:
+                    _, stderr_text = proc.communicate(timeout=min(0.5, remaining))
                     break
-
-        if not candidate:
-            raise RuntimeError("Сегмент не был загружен.")
-
-        expected_dur = max(1.0, r_end - r_start)
-        actual_dur = _probe_media_duration(ffmpeg_exe, candidate)
-        if actual_dur is not None and actual_dur < expected_dur * 0.5:
+                except subprocess.TimeoutExpired:
+                    continue
+        except Exception:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
             try:
-                candidate.unlink()
+                temp_mp4.unlink(missing_ok=True)
             except OSError:
                 pass
-            raise RuntimeError(f"Длительность сегмента ({actual_dur:.1f}s) меньше ожидаемой ({expected_dur:.1f}s).")
+            raise
 
-        return candidate
+        if proc.returncode != 0 or not temp_mp4.exists() or temp_mp4.stat().st_size <= 30_000:
+            err_tail = (stderr_text or "").strip()[-240:]
+            try:
+                temp_mp4.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise RuntimeError(f"Ошибка загрузки сегмента FFmpeg: {err_tail or 'пустой файл'}")
+
+        actual_dur = _probe_media_duration(ffmpeg_exe, temp_mp4)
+        if actual_dur is not None and actual_dur < seg_dur * 0.5:
+            try:
+                temp_mp4.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise RuntimeError(f"Длительность сегмента ({actual_dur:.1f}s) меньше ожидаемой ({seg_dur:.1f}s).")
+
+        temp_mp4.replace(target_mp4)
+        return target_mp4
+
+
+def should_prefer_full_download(video_duration: Optional[float], range_count: int) -> bool:
+    """
+    Decide whether one native chunked full download is faster and more reliable
+    than multiple separate HTTP range-seeks via FFmpeg.
+    """
+    if video_duration is None or video_duration <= 0:
+        return False
+    if video_duration <= 1800.0:
+        return True
+    if video_duration <= 2700.0 and range_count >= 2:
+        return True
+    return False
 
 
 def download_clips_media(
@@ -767,8 +952,8 @@ def download_clips_media(
     """
     Prepare local media sources for each clip.
     Returns list of (media_path, local_start, local_end) matching `clips`.
-    Uses fast partial segment download for long videos when full video isn't cached,
-    with automatic fallback to full cached download.
+    Uses fast timeout-enforced partial segment download for very long videos when full video
+    isn't cached, with automatic fallback to native chunked full cached download.
     """
     cache_dir.mkdir(parents=True, exist_ok=True)
     safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", video_id)
@@ -797,45 +982,63 @@ def download_clips_media(
 
     if should_partial:
         ranges = merge_clip_ranges(clips, video_duration=video_duration, pad_sec=2.0, merge_gap=6.0)
-        # For medium-length videos (<= 15 min) with >= 3 ranges, downloading full video ONCE
-        # is much faster than spawning many separate yt-dlp segment processes and caches it for all Shorts!
-        prefer_full_once = video_duration is not None and video_duration <= 900.0 and len(ranges) >= 3
+        prefer_full_once = should_prefer_full_download(video_duration, len(ranges))
         if not prefer_full_once:
             ffmpeg_exe = get_ffmpeg_exe()
             seg_dir = cache_dir / "segments"
+            cancel_event = threading.Event()
             try:
+                if progress_cb:
+                    progress_cb(10, f"Подготовка потоков для {len(ranges)} отрезк(ов)...")
+
+                extracted = _extract_stream_sources(
+                    url=url,
+                    cookies_browser=cookies_browser,
+                    proxy_url=proxy_url,
+                    cookies_file=cookies_file,
+                )
+                if extracted is None:
+                    raise RuntimeError("Прямая загрузка сегментов недоступна для этого потока.")
+                streams, http_proxy = extracted
+
                 seg_results: dict[int, tuple[float, float, Path]] = {}
                 keep_set: set[Path] = set()
                 if progress_cb:
-                    progress_cb(12, f"Параллельное скачивание {len(ranges)} отрезк(ов)...")
+                    progress_cb(14, f"Быстрое скачивание {len(ranges)} отрезк(ов)...")
 
-                workers = max(1, min(3, len(ranges)))
+                # Max 2 concurrent HTTP range seeks avoids YouTube per-IP throttling/stalls
+                workers = max(1, min(2, len(ranges)))
                 with ThreadPoolExecutor(max_workers=workers) as pool:
                     fut_map = {
                         pool.submit(
                             _download_single_segment,
-                            url,
+                            streams,
                             safe_id,
                             r_start,
                             r_end,
                             seg_dir,
                             ffmpeg_exe,
-                            cookies_browser=cookies_browser,
-                            proxy_url=proxy_url,
-                            cookies_file=cookies_file,
+                            http_proxy=http_proxy,
+                            cancel_event=cancel_event,
                         ): (idx, r_start, r_end)
                         for idx, (r_start, r_end) in enumerate(ranges)
                     }
                     done_n = 0
-                    for fut in as_completed(fut_map):
-                        idx, r_start, r_end = fut_map[fut]
-                        seg_path = fut.result()
-                        seg_results[idx] = (r_start, r_end, seg_path)
-                        keep_set.add(seg_path)
-                        done_n += 1
-                        if progress_cb:
-                            pct = int(12 + (done_n / max(1, len(ranges))) * 34)
-                            progress_cb(pct, f"Скачано отрезков: {done_n}/{len(ranges)}...")
+                    try:
+                        for fut in as_completed(fut_map):
+                            idx, r_start, r_end = fut_map[fut]
+                            seg_path = fut.result()
+                            seg_results[idx] = (r_start, r_end, seg_path)
+                            keep_set.add(seg_path)
+                            done_n += 1
+                            if progress_cb:
+                                pct = int(14 + (done_n / max(1, len(ranges))) * 32)
+                                progress_cb(pct, f"Скачано отрезков: {done_n}/{len(ranges)}...")
+                    except Exception:
+                        cancel_event.set()
+                        for pending_fut in fut_map:
+                            pending_fut.cancel()
+                        raise
 
                 seg_files = [seg_results[i] for i in range(len(ranges))]
                 prune_cache(cache_dir, keep_paths=keep_set)
@@ -858,8 +1061,9 @@ def download_clips_media(
                     progress_cb(46, f"Отрезки готовы ({len(ranges)} шт.) — запуск рендера...")
                 return mapped
             except Exception:
+                cancel_event.set()
                 if progress_cb:
-                    progress_cb(10, "Переход на полное скачивание видео...")
+                    progress_cb(10, "Переход на прямое скачивание видео...")
 
     full_path = download_video_cached(
         url=url,
@@ -921,7 +1125,10 @@ def download_audio_cached(
             "format": "bestaudio[ext=m4a]/bestaudio/best",
             "outtmpl": outtmpl,
             "progress_hooks": [hook],
-            "socket_timeout": 30,
+            "socket_timeout": 20,
+            "retries": 3,
+            "fragment_retries": 3,
+            "http_chunk_size": 10 * 1024 * 1024,
         }
         _apply_ytdlp_auth_opts(ydl_opts, cookies_browser=cookies_browser, proxy_url=proxy_url, cookies_file=cookies_file)
 
