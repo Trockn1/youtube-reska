@@ -19,6 +19,7 @@ from .reframe_service import (
     detect_best_face_score_in_frame,
 )
 from .satisfying_bg import generate_satisfying_media, resolve_satisfying_mode
+from .sfx_service import generate_transition_sfx_wav
 from .silence_service import apply_silence_removal
 from .youtube_service import get_ffmpeg_exe
 
@@ -285,17 +286,83 @@ def _extract_cue_timed_words(
     return _estimate_word_timings(cue.text, new_start, new_end)
 
 
+_POWER_WORD_STEMS = (
+    "секрет", "ошибк", "никогд", "главн", "деньг", "денег", "миллион", "миллиард",
+    "шок", "правд", "взлом", "бесплатн", "важн", "обязательн", "лучш", "худш",
+    "запрет", "проблем", "результат", "успех", "быстр", "факт", "смерт", "потер",
+    "прибыл", "доход", "заработ", "идеальн", "невероятн", "конец", "досмотри",
+    "secret", "mistake", "never", "money", "million", "billion", "shock", "truth",
+    "hack", "free", "best", "worst", "stop", "crazy", "viral", "insane", "warning",
+    "always", "profit", "important", "finally",
+)
+
+# (regex, emoji_char, ASS BGR color &H00BBGGRR)
+_AUTO_EMOJI_RULES: list[tuple[str, str, str]] = [
+    (r"(деньг|денег|доллар|рубл|заработ|доход|миллион|миллиард|богат|прибыл|бизнес|money|cash|dollar|million|profit|\$|₽|€)", "💰", "&H0000D7FF"),
+    (r"(ошибк|опасн|нельзя|стоп|провал|проблем|запрет|потер|худш|mistake|error|danger|stop|fail|wrong|warning)", "⚠", "&H0000B8FF"),
+    (r"(огонь|шок|горяч|круто|топ|бомб|жест|мощн|fire|crazy|insane|shock|hot|viral)", "🔥", "&H00266EFF"),
+    (r"(секрет|мозг|инсайт|невероятн|взлом|психолог|secret|mind|hack|brain|truth)", "🤯", "&H00FF78E6"),
+    (r"(рост|взлёт|успех|результат|старт|ускор|ракет|growth|launch|rocket|success|scale|fast)", "🚀", "&H00FFE500"),
+    (r"(процент|%|x2|x3|x5|x10|статист|цифр|график|percent|chart|metric|score)", "📈", "&H0014FF39"),
+    (r"(идея|совет|лайфхак|способ|метод|правил|шаг|инструкц|idea|tip|trick|rule|method)", "💡", "&H0038EEFF"),
+    (r"(цель|главн|точно|фокус|попадан|goal|focus|target|exact)", "🎯", "&H006644FF"),
+    (r"(врем|секунд|минут|час|быстр|срочн|time|second|minute|hour|quick)", "⏱", "&H00FFD040"),
+    (r"(любл|сердц|отношен|счаст|душа|love|heart|happy)", "❤", "&H005C3BFF"),
+    (r"(лидер|лучш|побед|корол|чемпион|номер 1|№1|best|king|winner|leader)", "👑", "&H0000D4FF"),
+    (r"(смеш|шутк|мем|ржач|прикол|угар|funny|joke|meme|lol|laugh)", "😂", "&H0020E0FF"),
+    (r"(видео|ролик|шортс|камер|монтаж|youtube|shorts|reels|tiktok|video)", "🎬", "&H00FF709B"),
+    (r"(сил|мощ|энерг|тренир|power|strong|energy|gym)", "💪", "&H002095FF"),
+]
+
+
+def _complementary_power_ass(accent_hex: str) -> str:
+    """Choose a contrasting high-impact second highlight color for numbers & power keywords."""
+    c = (accent_hex or "#FFE500").strip().upper()
+    if c in ("#FFE500", "#FF8C00", "#FFFFFF"):
+        return "&H0014FF39"  # Neon Green
+    if c in ("#39FF14", "#00E5FF"):
+        return "&H0000E5FF"  # Bright Yellow
+    if c in ("#FF3B5C",):
+        return "&H00FFE500"  # Electric Cyan
+    return "&H0014FF39"
+
+
+def _is_power_word(word: str) -> bool:
+    clean = re.sub(r"[^\w%$₽€+-]", "", (word or "").lower())
+    if not clean:
+        return False
+    if re.search(r"[\d%$₽€]", clean):
+        return True
+    if len(clean) < 3:
+        return False
+    return any(clean.startswith(stem) for stem in _POWER_WORD_STEMS)
+
+
+def _detect_chunk_emoji(words: list[str]) -> Optional[tuple[str, str]]:
+    joined = " ".join(words).lower()
+    for pattern, emoji_char, ass_col in _AUTO_EMOJI_RULES:
+        if re.search(pattern, joined):
+            return emoji_char, ass_col
+    return None
+
+
 def _build_word_highlight_dialogues(
     chunk: list[tuple[float, float, str]],
     uppercase: bool,
     accent_ass: str,
     pop_animation: bool,
     is_hormozi: bool = False,
+    smart_highlight: bool = True,
+    power_ass: str = "&H0014FF39",
+    chunk_emoji: Optional[tuple[str, str]] = None,
+    font_name: str = "Arial",
 ) -> list[tuple[float, float, str]]:
     if not chunk:
         return []
 
-    display_words = [w.upper() if uppercase else w for _, _, w in chunk]
+    raw_words = [w for _, _, w in chunk]
+    display_words = [w.upper() if uppercase else w for w in raw_words]
+    power_flags = [smart_highlight and _is_power_word(w) for w in raw_words]
     rows: list[tuple[float, float, str]] = []
     peak_scale = 118 if is_hormozi else 112
     rest_scale = 108 if is_hormozi else 104
@@ -303,22 +370,36 @@ def _build_word_highlight_dialogues(
     for active_idx, (ws, we, _) in enumerate(chunk):
         if we <= ws + 0.03:
             continue
+        is_active_power = power_flags[active_idx]
+        active_col = power_ass if is_active_power else accent_ass
+        active_peak = peak_scale + 6 if is_active_power else peak_scale
+        active_rest = rest_scale + 3 if is_active_power else rest_scale
+
         if pop_animation:
             anim = (
-                f"\\c{accent_ass}&\\fscx100\\fscy100"
-                f"\\t(0,75,\\fscx{peak_scale}\\fscy{peak_scale})"
-                f"\\t(75,165,\\fscx{rest_scale}\\fscy{rest_scale})"
+                f"\\c{active_col}&\\fscx100\\fscy100"
+                f"\\t(0,75,\\fscx{active_peak}\\fscy{active_peak})"
+                f"\\t(75,165,\\fscx{active_rest}\\fscy{active_rest})"
             )
         else:
-            anim = f"\\c{accent_ass}&\\fscx{rest_scale}\\fscy{rest_scale}"
+            anim = f"\\c{active_col}&\\fscx{active_rest}\\fscy{active_rest}"
 
         styled_parts: list[str] = []
         for idx, word_str in enumerate(display_words):
             esc = _escape_ass_text(word_str)
             if idx == active_idx:
                 styled_parts.append(f"{{{anim}}}{esc}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}")
+            elif power_flags[idx]:
+                styled_parts.append(f"{{\\c{power_ass}&}}{esc}{{\\c&H00FFFFFF&}}")
             else:
                 styled_parts.append(esc)
+
+        if chunk_emoji is not None:
+            emo_char, emo_col = chunk_emoji
+            emo_pop = "\\fscx85\\fscy85\\t(0,90,\\fscx112\\fscy112)\\t(90,170,\\fscx100\\fscy100)" if (pop_animation and active_idx == 0) else ""
+            styled_parts.append(
+                f"{{\\fnSegoe UI Emoji\\c{emo_col}&{emo_pop}}}{emo_char}{{\\fn{font_name}\\c&H00FFFFFF&\\fscx100\\fscy100}}"
+            )
 
         next_start = chunk[active_idx + 1][0] if active_idx + 1 < len(chunk) else we
         seg_end = max(we, next_start) if (next_start - we) < 0.25 else we
@@ -339,15 +420,19 @@ def generate_ass_overlay(
     subtitle_font: str = "Arial",
     subtitle_accent_color: str = "#FFE500",
     subtitle_animation: bool = True,
+    subtitle_smart_highlight: bool = True,
+    subtitle_auto_emoji: bool = False,
     speed: float = 1.0,
     top_hook_text: Optional[str] = None,
+    hook_banner_duration: float = 3.0,
     final_duration: float = 10.0,
 ) -> Optional[Path]:
-    """Generate ASS overlay with exact word-level karaoke/hormozi/neon_box/classic captions and hook banner."""
+    """Generate ASS overlay with exact word-level karaoke/hormozi/neon_box/classic captions, smart keyword highlight, auto-emoji, and animated hook banner."""
     speed = max(0.9, min(1.25, float(speed or 1.0)))
     scale_mult = {"sm": 0.84, "md": 1.0, "lg": 1.18}.get(subtitle_scale, 1.0)
     font_name = _sanitize_font_name(subtitle_font)
     accent_ass = hex_to_ass_color(subtitle_accent_color, fallback="&H0000E5FF")
+    power_ass = _complementary_power_ass(subtitle_accent_color)
 
     chunk_events: list[list[tuple[float, float, str]]] = []
     if burn_subtitles and transcript and clips:
@@ -395,11 +480,11 @@ def generate_ass_overlay(
         font_size = int(round(base_font * scale_mult))
         margin_lr = 72
         hook_font_size = 52
-        hook_margin_v = 115
+        hook_margin_v = 165
         if subtitle_position == "center":
             alignment, margin_v = 5, 0
         elif subtitle_position == "top":
-            alignment, margin_v = 8, 285 if has_hook else 175
+            alignment, margin_v = 8, 320 if has_hook else 195
         else:
             alignment, margin_v = 2, 360
     else:
@@ -464,12 +549,24 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     if has_hook and top_hook_text:
         hook_clean = _escape_ass_text(top_hook_text.strip()[:72])
+        hook_end = min(final_duration, max(1.0, float(hook_banner_duration or 3.0)))
+        if hook_end < final_duration - 0.5:
+            hook_styled = (
+                "{\\fad(160,340)\\fscx84\\fscy84"
+                "\\t(0,175,\\fscx105\\fscy105)"
+                "\\t(175,290,\\fscx100\\fscy100)}"
+                f"{hook_clean}"
+            )
+        else:
+            hook_styled = f"{{\\fad(160,220)}}{hook_clean}"
         lines.append(
-            f"Dialogue: 1,{_format_ass_time(0.0)},{_format_ass_time(final_duration)},HookBanner,,0,0,0,,{hook_clean}\n"
+            f"Dialogue: 1,{_format_ass_time(0.0)},{_format_ass_time(hook_end)},HookBanner,,0,0,0,,{hook_styled}\n"
         )
 
     uppercase = aspect_ratio == "9:16" or subtitle_style == "hormozi"
     for chunk in chunk_events:
+        raw_chunk_words = [w for _, _, w in chunk]
+        chunk_emo = _detect_chunk_emoji(raw_chunk_words) if subtitle_auto_emoji else None
         if subtitle_style in ("karaoke", "hormozi", "neon_box"):
             for ws, we, ktxt in _build_word_highlight_dialogues(
                 chunk,
@@ -477,13 +574,31 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 accent_ass=accent_ass,
                 pop_animation=subtitle_animation,
                 is_hormozi=(subtitle_style == "hormozi"),
+                smart_highlight=subtitle_smart_highlight,
+                power_ass=power_ass,
+                chunk_emoji=chunk_emo,
+                font_name=font_name,
             ):
-                lines.append(f"Dialogue: 0,{_format_ass_time(ws)},{_format_ass_time(we)},Default,,0,0,0,,{ktxt}\n")
+                if ws < final_duration - 0.03:
+                    lines.append(
+                        f"Dialogue: 0,{_format_ass_time(ws)},{_format_ass_time(min(we, final_duration))},Default,,0,0,0,,{ktxt}\n"
+                    )
         else:
             s = chunk[0][0]
-            e = max(chunk[-1][1], s + 0.15)
-            txt = " ".join(w for _, _, w in chunk)
-            escaped = _escape_ass_text(txt.upper() if uppercase else txt)
+            if s >= final_duration - 0.03:
+                continue
+            e = min(final_duration, max(chunk[-1][1], s + 0.15))
+            parts: list[str] = []
+            for w in raw_chunk_words:
+                esc = _escape_ass_text(w.upper() if uppercase else w)
+                if subtitle_smart_highlight and _is_power_word(w):
+                    parts.append(f"{{\\c{power_ass}&}}{esc}{{\\c&H00FFFFFF&}}")
+                else:
+                    parts.append(esc)
+            if chunk_emo is not None:
+                emo_char, emo_col = chunk_emo
+                parts.append(f"{{\\fnSegoe UI Emoji\\c{emo_col}&}}{emo_char}{{\\fn{font_name}\\c&H00FFFFFF&}}")
+            escaped = " ".join(parts)
             if subtitle_animation:
                 escaped = f"{{\\fscx96\\fscy96\\t(0,90,\\fscx100\\fscy100)}}{escaped}"
             lines.append(f"Dialogue: 0,{_format_ass_time(s)},{_format_ass_time(e)},Default,,0,0,0,,{escaped}\n")
@@ -674,6 +789,8 @@ def render_short_video(
     subtitle_font: str = "Arial",
     subtitle_accent_color: str = "#FFE500",
     subtitle_animation: bool = True,
+    subtitle_smart_highlight: bool = True,
+    subtitle_auto_emoji: bool = False,
     remove_silence: bool = False,
     silence_threshold_db: float = -32.0,
     min_silence_sec: float = 0.55,
@@ -755,9 +872,21 @@ def render_short_video(
         top_h, bot_h = (1920, 0) if aspect_ratio == "9:16" else (1080, 0)
         vid_w, vid_h = (1080, 1920) if aspect_ratio == "9:16" else (1920, 1080)
 
+    use_sfx = bool(uniq_on and uniq.sfx_transitions)
+    use_seamless_loop = bool(uniq_on and uniq.seamless_loop and final_duration >= 2.5)
+    loop_fade = 0.35 if use_seamless_loop else 0.0
+    output_duration = round(max(1.0, final_duration - loop_fade), 3)
+
     per_clip_tracks: list[Optional[dict]] = [None] * len(valid_pairs)
     use_per_clip_reframe = aspect_ratio == "9:16" and (
         crop_mode == "smart" or (crop_mode == "split" and not use_satisfying)
+    )
+    use_per_clip_crop = (
+        not use_per_clip_reframe
+        and aspect_ratio == "9:16"
+        and crop_mode != "blur"
+        and use_sfx
+        and len(valid_pairs) > 1
     )
     if use_per_clip_reframe:
         if progress_cb:
@@ -777,6 +906,7 @@ def render_short_video(
     filter_script_path: Optional[Path] = None
     sat_vid_path: Optional[Path] = None
     sat_aud_path: Optional[Path] = None
+    sfx_aud_path: Optional[Path] = None
     top_hook_text = short_title if (uniq_on and uniq.top_hook_banner) else None
 
     use_music = bool(music_path and music_path.exists())
@@ -790,7 +920,7 @@ def render_short_video(
                 mode=resolved_sat_mode,
                 width=1080,
                 height=bot_h,
-                duration=final_duration + 0.15,
+                duration=output_duration + 0.15,
                 video_out=sat_vid_candidate,
                 audio_out=sat_aud_candidate,
                 fps=30,
@@ -800,6 +930,22 @@ def render_short_video(
             )
             if meta_out is not None:
                 meta_out["satisfying_mode_used"] = resolved_sat_mode
+
+        if use_sfx:
+            cut_times: list[float] = []
+            if len(valid_clips) > 1:
+                acc = 0.0
+                for c in valid_clips[:-1]:
+                    acc += max(0.3, float(c.end) - float(c.start)) / speed
+                    if acc < output_duration - 0.15:
+                        cut_times.append(acc)
+            if cut_times or top_hook_text:
+                sfx_aud_path = generate_transition_sfx_wav(
+                    out_path=output_path.with_suffix(".sfx.wav"),
+                    total_duration=output_duration + 0.1,
+                    cut_times=cut_times,
+                    include_hook_pop=bool(top_hook_text),
+                )
 
         if (burn_subtitles and transcript) or top_hook_text:
             candidate_ass = output_path.with_suffix(".ass")
@@ -815,9 +961,12 @@ def render_short_video(
                 subtitle_font=subtitle_font,
                 subtitle_accent_color=subtitle_accent_color,
                 subtitle_animation=subtitle_animation,
+                subtitle_smart_highlight=subtitle_smart_highlight,
+                subtitle_auto_emoji=subtitle_auto_emoji,
                 speed=speed,
                 top_hook_text=top_hook_text,
-                final_duration=final_duration,
+                hook_banner_duration=float(uniq.hook_banner_duration),
+                final_duration=output_duration,
             )
 
         cmd: list[str] = [ffmpeg_exe, "-y", "-hide_banner"]
@@ -851,12 +1000,21 @@ def render_short_video(
             cmd.extend(["-i", str(sat_aud_path)])
             next_input_idx += 1
 
+        sfx_idx: Optional[int] = None
+        if sfx_aud_path is not None and sfx_aud_path.exists():
+            sfx_idx = next_input_idx
+            cmd.extend(["-i", str(sfx_aud_path)])
+            next_input_idx += 1
+
         filter_parts: list[str] = []
         concat_inputs: list[str] = []
         n = len(valid_pairs)
 
         for idx, (_, (_, local_start, local_end)) in enumerate(valid_pairs):
             clip_dur = max(0.3, local_end - local_start)
+            do_cut_punch = bool(use_sfx and idx > 0 and clip_dur >= 0.55 and (use_per_clip_reframe or use_per_clip_crop))
+            clip_out_lbl = f"vp{idx}" if do_cut_punch else f"v{idx}"
+
             if use_per_clip_reframe:
                 track = per_clip_tracks[idx] or {}
                 base_tag = f"vb{idx}"
@@ -865,7 +1023,7 @@ def render_short_video(
                     filter_parts.append(
                         build_split_screen_filter(
                             in_label=base_tag,
-                            out_label=f"v{idx}",
+                            out_label=clip_out_lbl,
                             left_center=track.get("left_center", (0.25, 0.42)),
                             right_center=track.get("right_center", (0.75, 0.42)),
                             uid=str(idx),
@@ -878,15 +1036,31 @@ def render_short_video(
                         x_expr = build_smart_crop_x_expr(track.get("keyframes") or [(0.0, 0.5)])
                         filter_parts.append(
                             f"[{base_tag}]scale={vid_w}:{vid_h}:force_original_aspect_ratio=increase,"
-                            f"crop={vid_w}:{vid_h}:x='{x_expr}':y='clip(0.38*ih-oh/2,0,ih-oh)',setsar=1[v{idx}]"
+                            f"crop={vid_w}:{vid_h}:x='{x_expr}':y='clip(0.38*ih-oh/2,0,ih-oh)',setsar=1[{clip_out_lbl}]"
                         )
                     else:
                         filter_parts.append(
                             f"[{base_tag}]scale={vid_w}:{vid_h}:force_original_aspect_ratio=increase,"
-                            f"crop={vid_w}:{vid_h}:x='(iw-ow)/2':y='clip(0.38*ih-oh/2,0,ih-oh)',setsar=1[v{idx}]"
+                            f"crop={vid_w}:{vid_h}:x='(iw-ow)/2':y='clip(0.38*ih-oh/2,0,ih-oh)',setsar=1[{clip_out_lbl}]"
                         )
+            elif use_per_clip_crop:
+                filter_parts.append(
+                    f"[{idx}:v]fps=30,setpts=PTS-STARTPTS,"
+                    f"scale={vid_w}:{vid_h}:force_original_aspect_ratio=increase,"
+                    f"crop={vid_w}:{vid_h}:x='(iw-ow)/2':y='clip(0.38*ih-oh/2,0,ih-oh)',setsar=1[{clip_out_lbl}]"
+                )
             else:
-                filter_parts.append(f"[{idx}:v]fps=30,setpts=PTS-STARTPTS[v{idx}]")
+                filter_parts.append(f"[{idx}:v]fps=30,setpts=PTS-STARTPTS[{clip_out_lbl}]")
+
+            if do_cut_punch:
+                # 150ms (5-frame) studio micro-zoom punch (1.065x -> 1.00x) with 0ms subtitle drift
+                filter_parts.append(
+                    f"[{clip_out_lbl}]split=2[za{idx}][zb{idx}];"
+                    f"[za{idx}]trim=0:0.167,setpts=PTS-STARTPTS,"
+                    f"zoompan=z='max(1,1.065-0.013*on)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={vid_w}x{vid_h}:fps=30,setsar=1[zpa{idx}];"
+                    f"[zb{idx}]trim=0.167,setpts=PTS-STARTPTS[zpb{idx}];"
+                    f"[zpa{idx}][zpb{idx}]concat=n=2:v=1:a=0,fps=30,setsar=1[v{idx}]"
+                )
 
             if has_audio:
                 a_chain = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS"
@@ -907,7 +1081,7 @@ def render_short_video(
         target_w, target_h = (1080, 1920) if aspect_ratio == "9:16" else (1920, 1080)
 
         # 1) Format aspect ratio (or top panel when split-screen satisfying physics is active)
-        if use_per_clip_reframe:
+        if use_per_clip_reframe or use_per_clip_crop:
             cur_v = "catv"
         elif aspect_ratio == "9:16":
             if crop_mode == "blur":
@@ -978,13 +1152,35 @@ def render_short_video(
                     filter_parts.append(f"[{cur_a}]{','.join(a_ops)}[uniqa]")
                     cur_a = "uniqa"
 
+        # 2a) Seamless Loop mode: wrap last 0.35s smoothly into opening 0.35s so end==start on replay
+        if use_seamless_loop:
+            filter_parts.append(
+                f"[{cur_v}]fps=30,format=yuv420p,setsar=1,split=3[lp_tail][lp_head][lp_body];"
+                f"[lp_tail]trim=start={output_duration:.3f}:duration={loop_fade:.3f},setpts=PTS-STARTPTS[lpt];"
+                f"[lp_head]trim=start=0:duration={loop_fade:.3f},setpts=PTS-STARTPTS[lph];"
+                f"[lp_body]trim=start={loop_fade:.3f}:end={output_duration:.3f},setpts=PTS-STARTPTS[lpb];"
+                f"[lph][lpt]blend=all_expr='A*min(1,T/{loop_fade:.3f})+B*(1-min(1,T/{loop_fade:.3f}))':shortest=1[lpmix];"
+                f"[lpmix][lpb]concat=n=2:v=1:a=0,fps=30,setsar=1[loopv]"
+            )
+            cur_v = "loopv"
+            if has_audio:
+                filter_parts.append(
+                    f"[{cur_a}]asplit=3[la_tail][la_head][la_body];"
+                    f"[la_tail]atrim=start={output_duration:.3f}:duration={loop_fade:.3f},asetpts=PTS-STARTPTS,afade=t=out:st=0:d={loop_fade:.3f}[lat];"
+                    f"[la_head]atrim=start=0:duration={loop_fade:.3f},asetpts=PTS-STARTPTS,afade=t=in:st=0:d={loop_fade:.3f}[lah];"
+                    f"[la_body]atrim=start={loop_fade:.3f}:end={output_duration:.3f},asetpts=PTS-STARTPTS[lab];"
+                    f"[lah][lat]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[lamix];"
+                    f"[lamix][lab]concat=n=2:v=0:a=1[loopa]"
+                )
+                cur_a = "loopa"
+
         # 2b) Stack procedural satisfying physics animation below main video (9:16 split-screen)
         if sat_v_idx is not None:
             filter_parts.append(
-                f"[{cur_v}]trim=0:{final_duration:.3f},setpts=PTS-STARTPTS,fps=30,scale=1080:{top_h},setsar=1[topv]"
+                f"[{cur_v}]trim=0:{output_duration:.3f},setpts=PTS-STARTPTS,fps=30,scale=1080:{top_h},setsar=1[topv]"
             )
             filter_parts.append(
-                f"[{sat_v_idx}:v]trim=0:{final_duration:.3f},setpts=PTS-STARTPTS,fps=30,scale=1080:{bot_h},setsar=1[satv]"
+                f"[{sat_v_idx}:v]trim=0:{output_duration:.3f},setpts=PTS-STARTPTS,fps=30,scale=1080:{bot_h},setsar=1[satv]"
             )
             filter_parts.append(
                 f"[topv][satv]vstack=inputs=2,"
@@ -997,7 +1193,7 @@ def render_short_video(
         # 2c) Top progress bar (over full 1080x1920 / 1920x1080 frame)
         if uniq_on and uniq.progress_bar:
             bar_h = 12 if aspect_ratio == "9:16" else 10
-            dur_str = f"{max(0.5, final_duration):.3f}"
+            dur_str = f"{max(0.5, output_duration):.3f}"
             filter_parts.append(f"color=c=#ff3b5c:s={target_w}x{bar_h}:r=30:d={dur_str}[pbar]")
             filter_parts.append(
                 f"[{cur_v}][pbar]overlay=x='-w+(t/{dur_str})*w':y=0:shortest=1[progv]"
@@ -1006,11 +1202,11 @@ def render_short_video(
 
         # 3) Background music mixing with optional auto-ducking (sidechaincompress)
         if music_idx is not None:
-            fade_out_d = min(1.2, max(0.2, final_duration * 0.25))
-            fade_out_st = max(0.0, final_duration - fade_out_d)
+            fade_out_d = min(1.2, max(0.2, output_duration * 0.25))
+            fade_out_st = max(0.0, output_duration - fade_out_d)
             filter_parts.append(
                 f"[{music_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                f"atrim=0:{final_duration:.3f},asetpts=PTS-STARTPTS,"
+                f"atrim=0:{output_duration:.3f},asetpts=PTS-STARTPTS,"
                 f"volume={music_volume_db:.1f}dB,"
                 f"afade=t=in:st=0:d=0.45,afade=t=out:st={fade_out_st:.3f}:d={fade_out_d:.3f}[bgm]"
             )
@@ -1033,7 +1229,7 @@ def render_short_video(
             sat_db = max(-36.0, min(-6.0, float(uniq.satisfying_audio_db)))
             filter_parts.append(
                 f"[{sat_a_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                f"atrim=0:{final_duration:.3f},asetpts=PTS-STARTPTS,volume={sat_db:.1f}dB[sata]"
+                f"atrim=0:{output_duration:.3f},asetpts=PTS-STARTPTS,volume={sat_db:.1f}dB[sata]"
             )
             if has_audio:
                 filter_parts.append(
@@ -1042,6 +1238,21 @@ def render_short_video(
                 cur_a = "satmixa"
             else:
                 cur_a = "sata"
+                has_audio = True
+
+        # 3c) Studio transition SFX (Whoosh / Hook Pop) mix
+        if sfx_idx is not None:
+            filter_parts.append(
+                f"[{sfx_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"atrim=0:{output_duration:.3f},asetpts=PTS-STARTPTS,volume=-11.5dB[sfxa]"
+            )
+            if has_audio:
+                filter_parts.append(
+                    f"[{cur_a}][sfxa]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[sfxmixa]"
+                )
+                cur_a = "sfxmixa"
+            else:
+                cur_a = "sfxa"
                 has_audio = True
 
         # 4) Standard -14 LUFS loudness normalization for Shorts/Reels/TikTok
@@ -1135,9 +1346,9 @@ def render_short_video(
                 if len(stderr_tail) > 40:
                     stderr_tail.pop(0)
                 m = time_re.search(line)
-                if m and progress_cb and final_duration > 0:
+                if m and progress_cb and output_duration > 0:
                     cur_s = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
-                    frac = min(1.0, max(0.0, cur_s / final_duration))
+                    frac = min(1.0, max(0.0, cur_s / output_duration))
                     pct = int(encode_start_pct + frac * encode_span)
                     if use_satisfying:
                         stage_label = "Склейка Split-Screen + физика..."
@@ -1151,12 +1362,12 @@ def render_short_video(
 
             ret = proc.wait()
             if ret == 0 and output_path.exists() and output_path.stat().st_size > 1000:
-                return round(final_duration, 2)
+                return round(output_duration, 2)
             last_tail = "\n".join(stderr_tail[-12:])
 
         raise RuntimeError(f"Ошибка FFmpeg при рендере:\n{last_tail}")
     finally:
-        for tmp_f in (ass_path, filter_script_path, sat_vid_path, sat_aud_path):
+        for tmp_f in (ass_path, filter_script_path, sat_vid_path, sat_aud_path, sfx_aud_path):
             if tmp_f and tmp_f.exists():
                 try:
                     tmp_f.unlink()

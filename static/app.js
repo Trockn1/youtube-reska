@@ -27,6 +27,9 @@
     subtitleFont: "Arial",
     subtitleAccentColor: "#FFE500",
     subtitleAnimation: true,
+    subtitleSmartHighlight: true,
+    subtitleAutoEmoji: false,
+    safeZoneMode: "off",
     removeSilence: false,
     silenceThresholdDb: -32.0,
     minSilenceSec: 0.55,
@@ -56,12 +59,20 @@
       audio_pitch: true,
       progress_bar: true,
       top_hook_banner: false,
+      hook_banner_duration: 3.0,
+      sfx_transitions: true,
+      seamless_loop: false,
       strip_metadata: true,
       satisfying_bg: "off",
       satisfying_split: "50_50",
       satisfying_audio: true,
       satisfying_audio_db: -18,
     },
+    profiles: [],
+    activeProfileId: "",
+    queueId: null,
+    queuePollTimer: null,
+    queueData: null,
     hasEnvGeminiKey: false,
     hasCookiesFile: false,
     whisperAvailable: false,
@@ -92,6 +103,9 @@
       audio_pitch: false,
       progress_bar: false,
       top_hook_banner: false,
+      hook_banner_duration: 3.0,
+      sfx_transitions: false,
+      seamless_loop: false,
       strip_metadata: false,
     },
     soft: {
@@ -105,6 +119,9 @@
       audio_pitch: true,
       progress_bar: true,
       top_hook_banner: false,
+      hook_banner_duration: 3.0,
+      sfx_transitions: true,
+      seamless_loop: false,
       strip_metadata: true,
     },
     strong: {
@@ -118,6 +135,9 @@
       audio_pitch: true,
       progress_bar: true,
       top_hook_banner: true,
+      hook_banner_duration: 3.0,
+      sfx_transitions: true,
+      seamless_loop: false,
       strip_metadata: true,
     },
   };
@@ -149,6 +169,16 @@
     sourceModeTabs: $("sourceModeTabs"),
     youtubeSourceRow: $("youtubeSourceRow"),
     localSourceRow: $("localSourceRow"),
+    queueSourceRow: $("queueSourceRow"),
+    batchUrlsInput: $("batchUrlsInput"),
+    queueMinScoreSelect: $("queueMinScoreSelect"),
+    queueUrlCount: $("queueUrlCount"),
+    heroProfileSelect: $("heroProfileSelect"),
+    queueDashboard: $("queueDashboard"),
+    queueSummaryText: $("queueSummaryText"),
+    downloadQueueZipBtn: $("downloadQueueZipBtn"),
+    closeQueueBtn: $("closeQueueBtn"),
+    queueItemsList: $("queueItemsList"),
     localFileInput: $("localFileInput"),
     pickLocalFileBtn: $("pickLocalFileBtn"),
     localFileName: $("localFileName"),
@@ -257,6 +287,13 @@
     aspectRatioGroup: $("aspectRatioGroup"),
     cropModeGroup: $("cropModeGroup"),
     cropModeButtons: $("cropModeButtons"),
+    channelProfileSelect: $("channelProfileSelect"),
+    saveProfileBtn: $("saveProfileBtn"),
+    deleteProfileBtn: $("deleteProfileBtn"),
+    safeZoneGroup: $("safeZoneGroup"),
+    liveSafeZones: $("liveSafeZones"),
+    szTopLabel: $("szTopLabel"),
+    szBotLabel: $("szBotLabel"),
     wordSyncBadge: $("wordSyncBadge"),
     livePreviewCanvas: $("livePreviewCanvas"),
     liveBgBlur: $("liveBgBlur"),
@@ -280,6 +317,8 @@
     subtitlePosGroup: $("subtitlePosGroup"),
     subtitleScaleGroup: $("subtitleScaleGroup"),
     subtitleAnimCheck: $("subtitleAnimCheck"),
+    subtitleSmartHighlightCheck: $("subtitleSmartHighlightCheck"),
+    subtitleAutoEmojiCheck: $("subtitleAutoEmojiCheck"),
     removeSilenceToggle: $("removeSilenceToggle"),
     silenceOptionsBox: $("silenceOptionsBox"),
     silencePresetGroup: $("silencePresetGroup"),
@@ -293,7 +332,11 @@
     uniqPitch: $("uniqPitch"),
     uniqProgress: $("uniqProgress"),
     uniqBanner: $("uniqBanner"),
+    uniqSfx: $("uniqSfx"),
+    uniqLoop: $("uniqLoop"),
     uniqMeta: $("uniqMeta"),
+    hookBannerDurRow: $("hookBannerDurRow"),
+    uniqHookDurGroup: $("uniqHookDurGroup"),
     uniqSpeedGroup: $("uniqSpeedGroup"),
     satisfyingGroup: $("satisfyingGroup"),
     satSummaryBadge: $("satSummaryBadge"),
@@ -467,6 +510,9 @@
         subtitleFont: state.subtitleFont,
         subtitleAccentColor: state.subtitleAccentColor,
         subtitleAnimation: state.subtitleAnimation,
+        subtitleSmartHighlight: state.subtitleSmartHighlight,
+        subtitleAutoEmoji: state.subtitleAutoEmoji,
+        safeZoneMode: state.safeZoneMode,
         removeSilence: state.removeSilence,
         silenceThresholdDb: state.silenceThresholdDb,
         minSilenceSec: state.minSilenceSec,
@@ -507,6 +553,9 @@
       if (p.subtitleFont) state.subtitleFont = p.subtitleFont;
       if (p.subtitleAccentColor) state.subtitleAccentColor = p.subtitleAccentColor;
       if (typeof p.subtitleAnimation === "boolean") state.subtitleAnimation = p.subtitleAnimation;
+      if (typeof p.subtitleSmartHighlight === "boolean") state.subtitleSmartHighlight = p.subtitleSmartHighlight;
+      if (typeof p.subtitleAutoEmoji === "boolean") state.subtitleAutoEmoji = p.subtitleAutoEmoji;
+      if (p.safeZoneMode) state.safeZoneMode = p.safeZoneMode;
       if (typeof p.removeSilence === "boolean") state.removeSilence = p.removeSilence;
       if (typeof p.silenceThresholdDb === "number") state.silenceThresholdDb = p.silenceThresholdDb;
       if (typeof p.minSilenceSec === "number") state.minSilenceSec = p.minSilenceSec;
@@ -547,6 +596,9 @@
       els.subtitlePosGroup.querySelectorAll(".chip-btn").forEach((b) => b.classList.toggle("active", b.dataset.value === state.subtitlePosition));
       els.subtitleScaleGroup.querySelectorAll(".chip-btn").forEach((b) => b.classList.toggle("active", b.dataset.value === state.subtitleScale));
       els.subtitleAnimCheck.checked = state.subtitleAnimation;
+      els.subtitleSmartHighlightCheck.checked = state.subtitleSmartHighlight;
+      els.subtitleAutoEmojiCheck.checked = state.subtitleAutoEmoji;
+      els.safeZoneGroup.querySelectorAll(".sz-chip").forEach((b) => b.classList.toggle("active", b.dataset.sz === state.safeZoneMode));
 
       els.removeSilenceToggle.checked = state.removeSilence;
       els.silenceOptionsBox.classList.toggle("hidden", !state.removeSilence);
@@ -1789,8 +1841,26 @@
     const showHook = uniqOn && state.uniq.top_hook_banner;
     els.liveHookBanner.classList.toggle("hidden", !showHook);
     if (showHook) {
-      els.liveHookBanner.textContent = (els.shortTitleInput.value || state.analysis?.short_title || "Заголовок").slice(0, 46);
+      const hdur = Number(state.uniq.hook_banner_duration) || 3;
+      const baseHook = (els.shortTitleInput.value || state.analysis?.short_title || "Заголовок").slice(0, 42);
+      els.liveHookBanner.textContent = hdur <= 5 ? `${baseHook}` : baseHook;
+      els.liveHookBanner.classList.toggle("hook-anim", hdur <= 5);
     }
+
+    // Safe Zones Overlay (Shorts / TikTok / Reels)
+    const sz = isVert ? state.safeZoneMode || "off" : "off";
+    const showSz = sz !== "off";
+    els.liveSafeZones.classList.toggle("hidden", !showSz);
+    els.liveSafeZones.classList.remove("sz-shorts", "sz-tiktok", "sz-reels");
+    if (showSz) {
+      els.liveSafeZones.classList.add(`sz-${sz}`);
+      const topMap = { shorts: "Shorts • Поиск", tiktok: "Подписки | Для вас", reels: "Reels • Камера" };
+      const botMap = { shorts: "@канал • Заголовок Shorts", tiktok: "@user • Описание + ♫ звук", reels: "@account • Описание Reels" };
+      els.szTopLabel.textContent = topMap[sz] || "UI";
+      els.szBotLabel.textContent = botMap[sz] || "@канал";
+    }
+    const shortsUi = canvas.querySelector(".live-shorts-ui");
+    if (shortsUi) shortsUi.classList.toggle("hidden", showSz);
 
     els.liveSubStage.classList.toggle("hidden", !state.burnSubtitles);
     els.liveSubStage.classList.remove("pos-bottom", "pos-center", "pos-top");
@@ -1800,6 +1870,12 @@
     sub.className = `live-sub-text style-${state.subtitleStyle}`;
     sub.style.fontFamily = `"${state.subtitleFont}", Arial, sans-serif`;
     sub.style.setProperty("--sub-accent", state.subtitleAccentColor);
+    const powerColor = ["#FFE500", "#FF8C00", "#FFFFFF"].includes(state.subtitleAccentColor.toUpperCase())
+      ? "#39FF14"
+      : state.subtitleAccentColor.toUpperCase() === "#FF3B5C"
+        ? "#00E5FF"
+        : "#FFE500";
+    sub.style.setProperty("--sub-power", powerColor);
 
     const sizeMap = {
       sm: state.subtitleStyle === "hormozi" ? "0.84rem" : "0.72rem",
@@ -1811,13 +1887,33 @@
     const words = getPreviewSampleWords();
     const activeIdx = words.length ? state.livePreviewWordIdx % words.length : 0;
     const isWordHighlight = state.subtitleStyle !== "classic";
-    sub.innerHTML = words
-      .map((w, i) => {
-        const active = isWordHighlight && i === activeIdx;
-        const popCls = active && state.subtitleAnimation ? " pop" : "";
-        return `<span class="live-word${active ? " active-word" : ""}${popCls}">${escapeHtml(w)}</span>`;
-      })
-      .join(" ");
+    const isPowerPreview = (w) => {
+      const c = String(w || "").toLowerCase();
+      return /[\d%$₽€]/.test(c) || /(секрет|ошибк|никогд|главн|деньг|миллион|шок|правд|взлом|лучш|быстр|факт|secret|mistake|money|best|viral)/.test(c);
+    };
+    const detectPreviewEmoji = (arr) => {
+      const j = arr.join(" ").toLowerCase();
+      if (/(деньг|денег|доллар|рубл|миллион|money|\$|₽)/.test(j)) return "💰";
+      if (/(ошибк|опасн|стоп|провал|mistake|stop)/.test(j)) return "⚠️";
+      if (/(секрет|мозг|инсайт|взлом|secret|hack)/.test(j)) return "🤯";
+      if (/(рост|успех|результат|быстр|rocket|growth)/.test(j)) return "🚀";
+      if (/(процент|%|цифр|score)/.test(j)) return "📈";
+      if (/(идея|совет|лайфхак|способ|idea|tip)/.test(j)) return "💡";
+      if (/(огонь|шок|топ|круто|fire|viral)/.test(j)) return "🔥";
+      return "🔥";
+    };
+    const emojiHtml = state.subtitleAutoEmoji && words.length ? `<span class="live-emoji-tag">${detectPreviewEmoji(words)}</span>` : "";
+
+    sub.innerHTML =
+      words
+        .map((w, i) => {
+          const active = isWordHighlight && i === activeIdx;
+          const power = state.subtitleSmartHighlight && isPowerPreview(w);
+          const popCls = active && state.subtitleAnimation ? " pop" : "";
+          const cls = `live-word${power ? " power-word" : active ? " active-word" : ""}${popCls}`;
+          return `<span class="${cls}">${escapeHtml(w)}</span>`;
+        })
+        .join(" ") + emojiHtml;
   }
 
   function startLivePreviewLoop() {
@@ -2173,11 +2269,31 @@
   }
 
   // ===== Source Tabs, Niche Preset & Analyze Submit =====
+  function parseQueueUrls() {
+    return (els.batchUrlsInput?.value || "")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 8);
+  }
+
+  function syncQueueUrlBadge() {
+    const urls = parseQueueUrls();
+    if (els.queueUrlCount) {
+      els.queueUrlCount.textContent = `${Math.min(10, urls.length)} ссылок`;
+    }
+  }
+
+  if (els.batchUrlsInput) {
+    els.batchUrlsInput.addEventListener("input", syncQueueUrlBadge);
+  }
+
   function syncAnalyzeBtnLabel() {
     const autoCut = els.autoRenderToggle?.checked;
     const lbl = els.analyzeBtn.querySelector(".btn-label");
     if (!lbl) return;
-    if (state.sourceMode === "local") {
+    if (state.sourceMode === "queue") {
+      lbl.textContent = "🚀 Запустить конвейер очереди";
+    } else if (state.sourceMode === "local") {
       lbl.textContent = autoCut ? "🚀 Загрузить, оценить и нарезать MP4" : "Загрузить и открыть";
     } else {
       lbl.textContent = autoCut ? "🚀 Найти, оценить и нарезать MP4" : "Анализировать видео";
@@ -2199,6 +2315,7 @@
     els.sourceModeTabs.querySelectorAll(".source-tab").forEach((b) => b.classList.toggle("active", b === btn));
     els.youtubeSourceRow.classList.toggle("hidden", state.sourceMode !== "youtube");
     els.localSourceRow.classList.toggle("hidden", state.sourceMode !== "local");
+    els.queueSourceRow.classList.toggle("hidden", state.sourceMode !== "queue");
     syncAnalyzeBtnLabel();
   });
 
@@ -2218,6 +2335,11 @@
     e.preventDefault();
     showError(els.analyzeError, "");
     els.analyzeNotice.classList.add("hidden");
+
+    if (state.sourceMode === "queue") {
+      await startBatchUrlQueue();
+      return;
+    }
 
     if (state.sourceMode === "local") {
       if (!state.localFile) {
@@ -2438,6 +2560,27 @@
     saveStudioPrefs();
   });
 
+  els.subtitleSmartHighlightCheck.addEventListener("change", () => {
+    state.subtitleSmartHighlight = els.subtitleSmartHighlightCheck.checked;
+    updateLivePreview();
+    saveStudioPrefs();
+  });
+
+  els.subtitleAutoEmojiCheck.addEventListener("change", () => {
+    state.subtitleAutoEmoji = els.subtitleAutoEmojiCheck.checked;
+    updateLivePreview();
+    saveStudioPrefs();
+  });
+
+  els.safeZoneGroup.addEventListener("click", (e) => {
+    const btn = e.target.closest(".sz-chip");
+    if (!btn) return;
+    state.safeZoneMode = btn.dataset.sz || "off";
+    els.safeZoneGroup.querySelectorAll(".sz-chip").forEach((b) => b.classList.toggle("active", b === btn));
+    updateLivePreview();
+    saveStudioPrefs();
+  });
+
   els.removeSilenceToggle.addEventListener("change", () => {
     state.removeSilence = els.removeSilenceToggle.checked;
     els.silenceOptionsBox.classList.toggle("hidden", !state.removeSilence);
@@ -2630,7 +2773,15 @@
     els.uniqPitch.checked = u.audio_pitch;
     els.uniqProgress.checked = u.progress_bar;
     els.uniqBanner.checked = u.top_hook_banner;
+    els.uniqSfx.checked = u.sfx_transitions !== false;
+    els.uniqLoop.checked = Boolean(u.seamless_loop);
     els.uniqMeta.checked = u.strip_metadata;
+    els.hookBannerDurRow.classList.toggle("hidden", !u.top_hook_banner);
+    const hdur = Number(u.hook_banner_duration) || 3;
+    els.uniqHookDurGroup.querySelectorAll(".chip-btn").forEach((b) => {
+      const targetD = parseFloat(b.dataset.hdur);
+      b.classList.toggle("active", targetD <= 5 ? hdur <= 5 : hdur > 5);
+    });
 
     els.uniqSpeedGroup.querySelectorAll(".chip-btn").forEach((b) => {
       b.classList.toggle("active", Math.abs(parseFloat(b.dataset.speed) - u.speed) < 0.005);
@@ -2716,6 +2867,8 @@
     [els.uniqPitch, "audio_pitch"],
     [els.uniqProgress, "progress_bar"],
     [els.uniqBanner, "top_hook_banner"],
+    [els.uniqSfx, "sfx_transitions"],
+    [els.uniqLoop, "seamless_loop"],
     [els.uniqMeta, "strip_metadata"],
   ].forEach(([el, key]) => {
     el.addEventListener("change", () => {
@@ -2724,6 +2877,15 @@
       state.uniq.preset = "custom";
       syncUniqUI();
     });
+  });
+
+  els.uniqHookDurGroup.addEventListener("click", (e) => {
+    const btn = e.target.closest(".chip-btn");
+    if (!btn) return;
+    state.uniq.hook_banner_duration = parseFloat(btn.dataset.hdur) || 3.0;
+    state.uniq.enabled = true;
+    state.uniq.preset = "custom";
+    syncUniqUI();
   });
 
   els.uniqSpeedGroup.addEventListener("click", (e) => {
@@ -2770,6 +2932,8 @@
           subtitle_font: state.subtitleFont,
           subtitle_accent_color: state.subtitleAccentColor,
           subtitle_animation: state.subtitleAnimation,
+          subtitle_smart_highlight: state.subtitleSmartHighlight,
+          subtitle_auto_emoji: state.subtitleAutoEmoji,
           remove_silence: state.removeSilence,
           silence_threshold_db: state.silenceThresholdDb,
           min_silence_sec: state.minSilenceSec,
@@ -2837,6 +3001,8 @@
           subtitle_font: state.subtitleFont,
           subtitle_accent_color: state.subtitleAccentColor,
           subtitle_animation: state.subtitleAnimation,
+          subtitle_smart_highlight: state.subtitleSmartHighlight,
+          subtitle_auto_emoji: state.subtitleAutoEmoji,
           remove_silence: state.removeSilence,
           silence_threshold_db: state.silenceThresholdDb,
           min_silence_sec: state.minSilenceSec,
@@ -2962,6 +3128,8 @@
           subtitle_font: state.subtitleFont,
           subtitle_accent_color: state.subtitleAccentColor,
           subtitle_animation: state.subtitleAnimation,
+          subtitle_smart_highlight: state.subtitleSmartHighlight,
+          subtitle_auto_emoji: state.subtitleAutoEmoji,
           remove_silence: state.removeSilence,
           silence_threshold_db: state.silenceThresholdDb,
           min_silence_sec: state.minSilenceSec,
@@ -3400,10 +3568,374 @@
     closeSettings();
   });
 
+  // ===== Channel Profiles (1-Click Presets) =====
+  function collectCurrentProfileSettings() {
+    return {
+      aspectRatio: state.aspectRatio,
+      cropMode: state.cropMode,
+      burnSubtitles: state.burnSubtitles,
+      subtitleStyle: state.subtitleStyle,
+      subtitleFont: state.subtitleFont,
+      subtitleAccentColor: state.subtitleAccentColor,
+      subtitlePosition: state.subtitlePosition,
+      subtitleScale: state.subtitleScale,
+      subtitleAnimation: state.subtitleAnimation,
+      subtitleSmartHighlight: state.subtitleSmartHighlight,
+      subtitleAutoEmoji: state.subtitleAutoEmoji,
+      removeSilence: state.removeSilence,
+      minSilenceSec: state.minSilenceSec,
+      silenceThresholdDb: state.silenceThresholdDb,
+      loudnorm: state.loudnorm,
+      musicFile: state.musicFile,
+      musicVolumeDb: state.musicVolumeDb,
+      musicDucking: state.musicDucking,
+      watermarkFile: state.watermarkFile,
+      watermarkPosition: state.watermarkPosition,
+      watermarkOpacity: state.watermarkOpacity,
+      nichePreset: els.nichePreset.value || "general",
+      customPrompt: els.customPromptInput.value || "",
+      targetDuration: els.targetDuration.value || "55",
+      shortsCount: els.shortsCount.value || "3",
+      uniq: { ...state.uniq },
+    };
+  }
+
+  function applyProfileSettings(s) {
+    if (!s || typeof s !== "object") return;
+    if (s.aspectRatio) state.aspectRatio = s.aspectRatio;
+    if (s.cropMode) state.cropMode = s.cropMode;
+    if (typeof s.burnSubtitles === "boolean") state.burnSubtitles = s.burnSubtitles;
+    if (s.subtitleStyle) state.subtitleStyle = s.subtitleStyle;
+    if (s.subtitleFont) state.subtitleFont = s.subtitleFont;
+    if (s.subtitleAccentColor) state.subtitleAccentColor = s.subtitleAccentColor;
+    if (s.subtitlePosition) state.subtitlePosition = s.subtitlePosition;
+    if (s.subtitleScale) state.subtitleScale = s.subtitleScale;
+    if (typeof s.subtitleAnimation === "boolean") state.subtitleAnimation = s.subtitleAnimation;
+    if (typeof s.subtitleSmartHighlight === "boolean") state.subtitleSmartHighlight = s.subtitleSmartHighlight;
+    if (typeof s.subtitleAutoEmoji === "boolean") state.subtitleAutoEmoji = s.subtitleAutoEmoji;
+    if (typeof s.removeSilence === "boolean") state.removeSilence = s.removeSilence;
+    if (typeof s.minSilenceSec === "number") state.minSilenceSec = s.minSilenceSec;
+    if (typeof s.silenceThresholdDb === "number") state.silenceThresholdDb = s.silenceThresholdDb;
+    if (typeof s.loudnorm === "boolean") state.loudnorm = s.loudnorm;
+    if (typeof s.musicFile === "string") state.musicFile = s.musicFile;
+    if (typeof s.musicVolumeDb === "number") state.musicVolumeDb = s.musicVolumeDb;
+    if (typeof s.musicDucking === "boolean") state.musicDucking = s.musicDucking;
+    if (typeof s.watermarkFile === "string") state.watermarkFile = s.watermarkFile;
+    if (s.watermarkPosition) state.watermarkPosition = s.watermarkPosition;
+    if (typeof s.watermarkOpacity === "number") state.watermarkOpacity = s.watermarkOpacity;
+    if (s.uniq && typeof s.uniq === "object") state.uniq = { ...state.uniq, ...s.uniq };
+
+    if (s.nichePreset) {
+      els.nichePreset.value = s.nichePreset;
+      els.customPromptRow.classList.toggle("hidden", s.nichePreset !== "custom");
+    }
+    if (typeof s.customPrompt === "string") els.customPromptInput.value = s.customPrompt;
+    if (s.targetDuration) els.targetDuration.value = String(s.targetDuration);
+    if (s.shortsCount) els.shortsCount.value = String(s.shortsCount);
+
+    els.aspectRatioGroup.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.value === state.aspectRatio));
+    els.cropModeGroup.classList.toggle("hidden", state.aspectRatio !== "9:16");
+    els.satisfyingGroup.classList.toggle("hidden", state.aspectRatio !== "9:16");
+    els.cropModeButtons.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.value === state.cropMode));
+    els.burnSubtitlesToggle.checked = state.burnSubtitles;
+    els.subtitleOptionsBox.classList.toggle("hidden", !state.burnSubtitles);
+    els.subtitleStyleGroup.querySelectorAll(".chip-btn").forEach((b) => b.classList.toggle("active", b.dataset.value === state.subtitleStyle));
+    els.subtitleFontSelect.value = state.subtitleFont;
+    els.subtitleAccentGroup.querySelectorAll(".swatch-btn").forEach((b) => b.classList.toggle("active", b.dataset.color === state.subtitleAccentColor));
+    els.subtitlePosGroup.querySelectorAll(".chip-btn").forEach((b) => b.classList.toggle("active", b.dataset.value === state.subtitlePosition));
+    els.subtitleScaleGroup.querySelectorAll(".chip-btn").forEach((b) => b.classList.toggle("active", b.dataset.value === state.subtitleScale));
+    els.subtitleAnimCheck.checked = state.subtitleAnimation;
+    els.subtitleSmartHighlightCheck.checked = state.subtitleSmartHighlight;
+    els.subtitleAutoEmojiCheck.checked = state.subtitleAutoEmoji;
+    els.removeSilenceToggle.checked = state.removeSilence;
+    els.silenceOptionsBox.classList.toggle("hidden", !state.removeSilence);
+    els.loudnormCheck.checked = state.loudnorm;
+    els.musicVolumeSlider.value = String(state.musicVolumeDb);
+    els.musicVolReadout.textContent = `${state.musicVolumeDb} дБ`;
+    els.musicDuckingCheck.checked = state.musicDucking;
+    if ([...els.musicFileSelect.options].some((o) => o.value === state.musicFile)) {
+      els.musicFileSelect.value = state.musicFile;
+      els.musicControlsRow.classList.toggle("hidden", !state.musicFile);
+      els.deleteMusicBtn.classList.toggle("hidden", !state.musicFile);
+    }
+    if ([...els.watermarkFileSelect.options].some((o) => o.value === state.watermarkFile)) {
+      els.watermarkFileSelect.value = state.watermarkFile;
+      els.watermarkControlsRow.classList.toggle("hidden", !state.watermarkFile);
+      els.deleteWatermarkBtn.classList.toggle("hidden", !state.watermarkFile);
+    }
+    els.watermarkPosGroup.querySelectorAll(".chip-btn").forEach((b) => b.classList.toggle("active", b.dataset.pos === state.watermarkPosition));
+    const wmPct = Math.round(state.watermarkOpacity * 100);
+    els.wmOpacitySlider.value = String(wmPct);
+    els.wmOpacityReadout.textContent = `${wmPct}%`;
+    syncUniqUI();
+  }
+
+  function renderProfileSelects() {
+    const selects = [els.channelProfileSelect, els.heroProfileSelect].filter(Boolean);
+    selects.forEach((sel) => {
+      sel.innerHTML = '<option value="">Свои настройки</option>';
+      const builtinGroup = document.createElement("optgroup");
+      builtinGroup.label = "Готовые шаблоны";
+      const customGroup = document.createElement("optgroup");
+      customGroup.label = "Мои профили каналов";
+
+      let hasCustom = false;
+      state.profiles.forEach((p) => {
+        const opt = document.createElement("option");
+        opt.value = p.profile_id;
+        opt.textContent = p.name;
+        if (p.builtin) builtinGroup.appendChild(opt);
+        else {
+          customGroup.appendChild(opt);
+          hasCustom = true;
+        }
+      });
+      sel.appendChild(builtinGroup);
+      if (hasCustom) sel.appendChild(customGroup);
+      sel.value = state.activeProfileId || "";
+    });
+    const active = state.profiles.find((p) => p.profile_id === state.activeProfileId);
+    if (els.deleteProfileBtn) {
+      els.deleteProfileBtn.classList.toggle("hidden", !active || active.builtin);
+    }
+  }
+
+  async function loadProfiles() {
+    try {
+      const resp = await fetch("/api/profiles");
+      if (!resp.ok) return;
+      state.profiles = await resp.json();
+      renderProfileSelects();
+    } catch (_) {}
+  }
+
+  function handleProfileSelectChange(profileId) {
+    state.activeProfileId = profileId || "";
+    renderProfileSelects();
+    const found = state.profiles.find((p) => p.profile_id === state.activeProfileId);
+    if (found) {
+      applyProfileSettings(found.settings);
+    }
+  }
+
+  els.channelProfileSelect?.addEventListener("change", () => handleProfileSelectChange(els.channelProfileSelect.value));
+  els.heroProfileSelect?.addEventListener("change", () => handleProfileSelectChange(els.heroProfileSelect.value));
+
+  els.saveProfileBtn?.addEventListener("click", async () => {
+    const suggested = state.profiles.find((p) => p.profile_id === state.activeProfileId && !p.builtin)?.name || "";
+    const name = window.prompt("Название профиля канала (например: Канал Подкасты):", suggested);
+    if (!name || !name.trim()) return;
+    try {
+      const resp = await fetch("/api/profiles", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name.trim(), settings: collectCurrentProfileSettings() }),
+      });
+      const saved = await resp.json();
+      if (!resp.ok) throw new Error(saved.detail || "Не удалось сохранить профиль.");
+      state.activeProfileId = saved.profile_id;
+      await loadProfiles();
+    } catch (err) {
+      showError(els.renderError, err.message);
+    }
+  });
+
+  els.deleteProfileBtn?.addEventListener("click", async () => {
+    const id = state.activeProfileId;
+    if (!id || id.startsWith("builtin_")) return;
+    const resp = await fetch(`/api/profiles/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (resp.ok) {
+      state.activeProfileId = "";
+      await loadProfiles();
+    }
+  });
+
+  // ===== Batch URL Queue Pipeline =====
+  async function startBatchUrlQueue() {
+    const urls = parseQueueUrls();
+    if (!urls.length) {
+      showError(els.analyzeError, "Вставьте хотя бы одну ссылку YouTube (по одной на строку).");
+      return;
+    }
+
+    els.analyzeBtn.disabled = true;
+    els.analyzeSpinner.classList.remove("hidden");
+    try {
+      const resp = await fetch("/api/queue/batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          urls: urls.slice(0, 10),
+          min_viral_score: parseInt(els.queueMinScoreSelect.value, 10) || 0,
+          target_duration: parseInt(els.targetDuration.value, 10) || 55,
+          shorts_count: parseInt(els.shortsCount.value, 10) || 2,
+          mode: els.analysisMode.value,
+          niche_preset: els.nichePreset.value || "general",
+          custom_prompt: els.customPromptInput.value.trim() || null,
+          gemini_api_key: getSavedKey() || null,
+          gemini_model: getSavedModel(),
+          cookies_browser: getSavedCookiesBrowser() || null,
+          proxy_url: getSavedProxy() || null,
+          aspect_ratio: state.aspectRatio,
+          crop_mode: state.cropMode,
+          burn_subtitles: state.burnSubtitles,
+          subtitle_style: state.subtitleStyle,
+          subtitle_position: state.subtitlePosition,
+          subtitle_scale: state.subtitleScale,
+          subtitle_font: state.subtitleFont,
+          subtitle_accent_color: state.subtitleAccentColor,
+          subtitle_animation: state.subtitleAnimation,
+          subtitle_smart_highlight: state.subtitleSmartHighlight,
+          subtitle_auto_emoji: state.subtitleAutoEmoji,
+          remove_silence: state.removeSilence,
+          silence_threshold_db: state.silenceThresholdDb,
+          min_silence_sec: state.minSilenceSec,
+          audio_crossfade: state.audioCrossfade,
+          loudnorm: state.loudnorm,
+          music_file: state.musicFile || null,
+          music_volume_db: state.musicVolumeDb,
+          music_ducking: state.musicDucking,
+          watermark_file: state.watermarkFile || null,
+          watermark_position: state.watermarkPosition,
+          watermark_opacity: state.watermarkOpacity,
+          encoder_mode: state.encoderMode,
+          partial_download: state.partialDownload,
+          uniqualization: state.uniq,
+        }),
+      });
+      const qjob = await resp.json();
+      if (!resp.ok) throw new Error(qjob.detail || "Не удалось запустить очередь.");
+      state.queueId = qjob.queue_id;
+      state.queueData = qjob;
+      els.queueDashboard.classList.remove("hidden");
+      renderQueueDashboard(qjob);
+      pollBatchQueue(qjob.queue_id);
+      els.queueDashboard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (err) {
+      showError(els.analyzeError, err.message);
+    } finally {
+      els.analyzeBtn.disabled = false;
+      els.analyzeSpinner.classList.add("hidden");
+      syncAnalyzeBtnLabel();
+    }
+  }
+
+  function renderQueueDashboard(q) {
+    if (!q) return;
+    els.queueSummaryText.textContent =
+      `Обработано видео: ${q.processed_urls}/${q.total_urls} • Порог: ≥ ${q.min_viral_score}/100 • Отобрано: ${q.accepted_count} • Отсеяно: ${q.skipped_count} • Собрано MP4: ${q.rendered_count}`;
+
+    const doneJobIds = [];
+    els.queueItemsList.innerHTML = "";
+    (q.items || []).forEach((it, idx) => {
+      const card = document.createElement("div");
+      card.className = "queue-item-card";
+
+      const statusLabels = {
+        queued: "В очереди",
+        analyzing: "Анализ...",
+        rendering: "Сборка MP4...",
+        done: "Готово ✓",
+        skipped: "Отсеяно",
+        error: "Ошибка",
+      };
+      const pillCls = it.status === "done" ? "q-pill-ok" : it.status === "error" ? "q-pill-err" : "q-pill-skip";
+
+      const top = document.createElement("div");
+      top.className = "queue-item-top";
+      top.innerHTML =
+        `<span class="queue-item-title">#${idx + 1} ${escapeHtml(it.title || it.url)}</span>` +
+        `<span class="${pillCls}">${statusLabels[it.status] || it.status}</span>`;
+
+      const stage = document.createElement("div");
+      stage.className = "queue-item-stage";
+      stage.textContent = it.error ? `Ошибка: ${it.error}` : it.stage || "";
+
+      card.append(top, stage);
+
+      if (it.packs && it.packs.length) {
+        const list = document.createElement("div");
+        list.className = "queue-packs-list";
+        it.packs.forEach((pk) => {
+          const row = document.createElement("div");
+          row.className = `queue-pack-row${pk.accepted ? "" : " skipped"}`;
+
+          const left = document.createElement("div");
+          left.className = "queue-pack-left";
+          const scCls = pk.accepted ? "q-pill-ok" : "q-pill-skip";
+          const scTxt = pk.accepted ? `${pk.score}/100 • ${pk.grade} ✓` : `${pk.score}/100 ✕ отсеян`;
+          left.innerHTML = `<span class="${scCls}">${scTxt}</span><span class="queue-pack-name">${escapeHtml(pk.short_title || "Шорт")}</span>`;
+          row.appendChild(left);
+
+          if (pk.accepted) {
+            if (pk.status === "done" && pk.output_url && pk.job_id) {
+              doneJobIds.push(pk.job_id);
+              const dl = document.createElement("a");
+              dl.className = "btn btn-sm btn-secondary";
+              dl.href = `${pk.output_url}?download=1`;
+              dl.setAttribute("download", pk.download_filename || `short_${pk.job_id}.mp4`);
+              dl.textContent = "Скачать MP4";
+              row.appendChild(dl);
+            } else if (pk.status === "error") {
+              const errSp = document.createElement("span");
+              errSp.className = "q-pill-err";
+              errSp.textContent = "Ошибка рендера";
+              row.appendChild(errSp);
+            } else {
+              const pctSp = document.createElement("strong");
+              pctSp.textContent = `${pk.progress || 0}%`;
+              row.appendChild(pctSp);
+            }
+          }
+          list.appendChild(row);
+        });
+        card.appendChild(list);
+      }
+
+      els.queueItemsList.appendChild(card);
+    });
+
+    els.downloadQueueZipBtn.classList.toggle("hidden", doneJobIds.length === 0);
+    els.downloadQueueZipBtn.dataset.jobIds = JSON.stringify(doneJobIds);
+  }
+
+  function pollBatchQueue(queueId) {
+    if (state.queuePollTimer) clearInterval(state.queuePollTimer);
+    const tick = async () => {
+      try {
+        const resp = await fetch(`/api/queue/${encodeURIComponent(queueId)}`);
+        if (!resp.ok) return;
+        const q = await resp.json();
+        state.queueData = q;
+        renderQueueDashboard(q);
+        if (q.status === "done" || q.status === "error") {
+          clearInterval(state.queuePollTimer);
+          state.queuePollTimer = null;
+          loadHistory();
+          refreshCacheStats();
+        }
+      } catch (_) {}
+    };
+    tick();
+    state.queuePollTimer = setInterval(tick, 1300);
+  }
+
+  els.downloadQueueZipBtn?.addEventListener("click", () => {
+    try {
+      const ids = JSON.parse(els.downloadQueueZipBtn.dataset.jobIds || "[]");
+      if (ids.length) downloadJobsZip(ids, "clippulse_queue_best");
+    } catch (_) {}
+  });
+
+  els.closeQueueBtn?.addEventListener("click", () => {
+    els.queueDashboard.classList.add("hidden");
+  });
+
   // ===== Init =====
   async function init() {
     restoreStudioPrefs();
     refreshAiStatusPill();
+    loadProfiles();
     try {
       const resp = await fetch("/api/health");
       if (resp.ok) {

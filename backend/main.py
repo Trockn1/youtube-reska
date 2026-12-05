@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import threading
+import time
 import uuid
 import zipfile
 from datetime import datetime, timezone
@@ -28,15 +29,22 @@ from .models import (
     SUPPORTED_SUBTITLE_FONTS,
     AnalyzeRequest,
     AnalyzeResponse,
+    BatchQueueJob,
+    BatchQueueRequest,
     BatchRenderRequest,
     BatchRenderResponse,
     CacheStats,
+    ChannelProfile,
     ClipSegment,
     ExportSrtRequest,
     ExportZipRequest,
+    QueuePackResult,
+    QueueVideoItem,
     RegenerateCoverRequest,
+    RenderClipInput,
     RenderJob,
     RenderRequest,
+    SaveProfileRequest,
     ScoreRequest,
     TranscribeJob,
     TranscribeRequest,
@@ -71,6 +79,7 @@ UPLOADS_DIR = DATA_DIR / "uploads"
 MUSIC_DIR = DATA_DIR / "assets" / "music"
 WATERMARK_DIR = DATA_DIR / "assets" / "watermarks"
 COOKIES_FILE = DATA_DIR / "cookies.txt"
+PROFILES_FILE = DATA_DIR / "profiles.json"
 STATIC_DIR = BASE_DIR / "static"
 
 for _d in (CACHE_DIR, OUTPUT_DIR, UPLOADS_DIR, MUSIC_DIR, WATERMARK_DIR):
@@ -102,6 +111,185 @@ RENDER_SEMAPHORE = threading.Semaphore(2)
 
 TRANSCRIBE_JOBS: dict[str, TranscribeJob] = {}
 TRANSCRIBE_LOCK = threading.Lock()
+
+QUEUE_JOBS: dict[str, BatchQueueJob] = {}
+QUEUE_LOCK = threading.Lock()
+PROFILES_LOCK = threading.Lock()
+
+BUILTIN_PROFILES: list[ChannelProfile] = [
+    ChannelProfile(
+        profile_id="builtin_hormozi",
+        name="🔥 Агрессивный Hormozi",
+        builtin=True,
+        settings={
+            "aspectRatio": "9:16",
+            "cropMode": "smart",
+            "burnSubtitles": True,
+            "subtitleStyle": "hormozi",
+            "subtitleFont": "Impact",
+            "subtitleAccentColor": "#39FF14",
+            "subtitlePosition": "bottom",
+            "subtitleScale": "lg",
+            "subtitleAnimation": True,
+            "subtitleSmartHighlight": True,
+            "subtitleAutoEmoji": True,
+            "removeSilence": True,
+            "minSilenceSec": 0.45,
+            "silenceThresholdDb": -31.0,
+            "loudnorm": True,
+            "nichePreset": "aggressive_hook",
+            "uniq": {
+                "enabled": True,
+                "preset": "custom",
+                "mirror_flip": False,
+                "zoom_crop": True,
+                "ken_burns": False,
+                "color_grade": True,
+                "speed": 1.06,
+                "audio_pitch": True,
+                "progress_bar": True,
+                "top_hook_banner": True,
+                "hook_banner_duration": 3.0,
+                "sfx_transitions": True,
+                "seamless_loop": False,
+                "strip_metadata": True,
+                "satisfying_bg": "off",
+                "satisfying_split": "50_50",
+                "satisfying_audio": True,
+                "satisfying_audio_db": -18,
+            },
+        },
+    ),
+    ChannelProfile(
+        profile_id="builtin_physics",
+        name="🎮 Физика + Удержание 9:16",
+        builtin=True,
+        settings={
+            "aspectRatio": "9:16",
+            "cropMode": "smart",
+            "burnSubtitles": True,
+            "subtitleStyle": "hormozi",
+            "subtitleFont": "Impact",
+            "subtitleAccentColor": "#FFE500",
+            "subtitlePosition": "center",
+            "subtitleScale": "md",
+            "subtitleAnimation": True,
+            "subtitleSmartHighlight": True,
+            "subtitleAutoEmoji": True,
+            "removeSilence": True,
+            "minSilenceSec": 0.55,
+            "silenceThresholdDb": -32.0,
+            "loudnorm": True,
+            "nichePreset": "general",
+            "uniq": {
+                "enabled": True,
+                "preset": "custom",
+                "mirror_flip": False,
+                "zoom_crop": True,
+                "ken_burns": False,
+                "color_grade": True,
+                "speed": 1.04,
+                "audio_pitch": True,
+                "progress_bar": True,
+                "top_hook_banner": True,
+                "hook_banner_duration": 3.0,
+                "sfx_transitions": True,
+                "seamless_loop": False,
+                "strip_metadata": True,
+                "satisfying_bg": "random",
+                "satisfying_split": "50_50",
+                "satisfying_audio": True,
+                "satisfying_audio_db": -18,
+            },
+        },
+    ),
+    ChannelProfile(
+        profile_id="builtin_podcast",
+        name="🎙 Подкаст / Инсайты",
+        builtin=True,
+        settings={
+            "aspectRatio": "9:16",
+            "cropMode": "split",
+            "burnSubtitles": True,
+            "subtitleStyle": "karaoke",
+            "subtitleFont": "Bahnschrift",
+            "subtitleAccentColor": "#FFE500",
+            "subtitlePosition": "center",
+            "subtitleScale": "md",
+            "subtitleAnimation": True,
+            "subtitleSmartHighlight": True,
+            "subtitleAutoEmoji": False,
+            "removeSilence": True,
+            "minSilenceSec": 0.65,
+            "silenceThresholdDb": -34.0,
+            "loudnorm": True,
+            "nichePreset": "podcast",
+            "uniq": {
+                "enabled": True,
+                "preset": "soft",
+                "mirror_flip": False,
+                "zoom_crop": True,
+                "ken_burns": False,
+                "color_grade": True,
+                "speed": 1.04,
+                "audio_pitch": False,
+                "progress_bar": True,
+                "top_hook_banner": True,
+                "hook_banner_duration": 3.0,
+                "sfx_transitions": True,
+                "seamless_loop": False,
+                "strip_metadata": True,
+                "satisfying_bg": "off",
+                "satisfying_split": "50_50",
+                "satisfying_audio": True,
+                "satisfying_audio_db": -18,
+            },
+        },
+    ),
+    ChannelProfile(
+        profile_id="builtin_loop_edu",
+        name="🔁 Обучение + Бесшовная петля",
+        builtin=True,
+        settings={
+            "aspectRatio": "9:16",
+            "cropMode": "smart",
+            "burnSubtitles": True,
+            "subtitleStyle": "neon_box",
+            "subtitleFont": "Segoe UI",
+            "subtitleAccentColor": "#00E5FF",
+            "subtitlePosition": "bottom",
+            "subtitleScale": "md",
+            "subtitleAnimation": True,
+            "subtitleSmartHighlight": True,
+            "subtitleAutoEmoji": True,
+            "removeSilence": True,
+            "minSilenceSec": 0.55,
+            "silenceThresholdDb": -32.0,
+            "loudnorm": True,
+            "nichePreset": "education",
+            "uniq": {
+                "enabled": True,
+                "preset": "custom",
+                "mirror_flip": False,
+                "zoom_crop": True,
+                "ken_burns": False,
+                "color_grade": True,
+                "speed": 1.04,
+                "audio_pitch": False,
+                "progress_bar": True,
+                "top_hook_banner": True,
+                "hook_banner_duration": 3.0,
+                "sfx_transitions": True,
+                "seamless_loop": True,
+                "strip_metadata": True,
+                "satisfying_bg": "off",
+                "satisfying_split": "50_50",
+                "satisfying_audio": True,
+                "satisfying_audio_db": -18,
+            },
+        },
+    ),
+]
 
 
 def _safe_id(raw: str) -> str:
@@ -669,6 +857,8 @@ def _run_render_pipeline(job_id: str, req: RenderRequest) -> None:
                 subtitle_font=req.subtitle_font,
                 subtitle_accent_color=req.subtitle_accent_color,
                 subtitle_animation=req.subtitle_animation,
+                subtitle_smart_highlight=req.subtitle_smart_highlight,
+                subtitle_auto_emoji=req.subtitle_auto_emoji,
                 remove_silence=req.remove_silence,
                 silence_threshold_db=req.silence_threshold_db,
                 min_silence_sec=req.min_silence_sec,
@@ -836,6 +1026,8 @@ def api_render_batch(req: BatchRenderRequest) -> BatchRenderResponse:
             subtitle_font=req.subtitle_font,
             subtitle_accent_color=req.subtitle_accent_color,
             subtitle_animation=req.subtitle_animation,
+            subtitle_smart_highlight=req.subtitle_smart_highlight,
+            subtitle_auto_emoji=req.subtitle_auto_emoji,
             remove_silence=req.remove_silence,
             silence_threshold_db=req.silence_threshold_db,
             min_silence_sec=req.min_silence_sec,
@@ -1078,6 +1270,284 @@ def api_get_video(job_id: str, download: bool = Query(default=False)) -> FileRes
     if download:
         headers["Content-Disposition"] = _build_content_disposition(filename, f"short_{safe}.mp4")
     return FileResponse(mp4, media_type="video/mp4", headers=headers)
+
+
+# ===== Channel Profiles (Presets) =====
+def _load_custom_profiles() -> list[ChannelProfile]:
+    if not PROFILES_FILE.exists():
+        return []
+    try:
+        raw = json.loads(PROFILES_FILE.read_text(encoding="utf-8"))
+        return [ChannelProfile(**item) for item in raw if isinstance(item, dict)]
+    except Exception:
+        return []
+
+
+def _save_custom_profiles(items: list[ChannelProfile]) -> None:
+    PROFILES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PROFILES_FILE.write_text(
+        json.dumps([p.model_dump() for p in items], ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+@app.get("/api/profiles", response_model=list[ChannelProfile])
+def api_list_profiles() -> list[ChannelProfile]:
+    with PROFILES_LOCK:
+        return [*BUILTIN_PROFILES, *_load_custom_profiles()]
+
+
+@app.post("/api/profiles", response_model=ChannelProfile)
+def api_save_profile(req: SaveProfileRequest) -> ChannelProfile:
+    clean_name = req.name.strip()[:64]
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Укажите название профиля канала.")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with PROFILES_LOCK:
+        custom = _load_custom_profiles()
+        existing = next((p for p in custom if p.name.lower() == clean_name.lower()), None)
+        if existing is not None:
+            existing.name = clean_name
+            existing.settings = dict(req.settings)
+            existing.updated_at = now_iso
+            saved = existing
+        else:
+            saved = ChannelProfile(
+                profile_id=f"prof_{uuid.uuid4().hex[:8]}",
+                name=clean_name,
+                builtin=False,
+                settings=dict(req.settings),
+                updated_at=now_iso,
+            )
+            custom.append(saved)
+        _save_custom_profiles(custom)
+    return saved
+
+
+@app.delete("/api/profiles/{profile_id}")
+def api_delete_profile(profile_id: str) -> dict:
+    safe = _safe_id(profile_id)
+    if safe.startswith("builtin_"):
+        raise HTTPException(status_code=400, detail="Встроенные профили нельзя удалить.")
+    with PROFILES_LOCK:
+        custom = _load_custom_profiles()
+        kept = [p for p in custom if p.profile_id != safe]
+        if len(kept) == len(custom):
+            raise HTTPException(status_code=404, detail="Профиль не найден.")
+        _save_custom_profiles(kept)
+    return {"deleted": True, "profile_id": safe}
+
+
+# ===== Batch URL Queue + Auto Viral Score Filter =====
+def _sync_queue_pack_statuses(qjob: BatchQueueJob) -> None:
+    rendered = 0
+    for item in qjob.items:
+        for pk in item.packs:
+            if pk.job_id:
+                with JOBS_LOCK:
+                    rj = JOBS.get(pk.job_id)
+                if rj is not None:
+                    pk.status = rj.status
+                    pk.progress = rj.progress
+                    pk.output_url = rj.output_url
+                    pk.download_filename = rj.download_filename
+                    pk.error = rj.error
+            if pk.status == "done":
+                rendered += 1
+    qjob.rendered_count = rendered
+
+
+def _run_batch_queue(queue_id: str, req: BatchQueueRequest) -> None:
+    with QUEUE_LOCK:
+        qjob = QUEUE_JOBS.get(queue_id)
+        if qjob is None:
+            return
+        qjob.status = "running"
+
+    cookies_file = COOKIES_FILE if COOKIES_FILE.exists() else None
+    for idx in range(len(qjob.items)):
+        with QUEUE_LOCK:
+            item = qjob.items[idx]
+            item.status = "analyzing"
+            item.stage = "Загрузка данных и анализ моментов..."
+
+        try:
+            bundle = fetch_video_bundle(
+                item.url,
+                cookies_browser=req.cookies_browser,
+                proxy_url=req.proxy_url,
+                cookies_file=cookies_file,
+            )
+            with QUEUE_LOCK:
+                item.video_id = bundle["video"].video_id
+                item.title = bundle["video"].title
+                item.stage = "Оценка виральности (0–100)..."
+
+            analysis = analyze_video(
+                video=bundle["video"],
+                transcript=bundle["transcript"],
+                heatmap=bundle["heatmap"],
+                chapters=bundle["chapters"],
+                target_duration=req.target_duration,
+                mode=req.mode,
+                shorts_count=req.shorts_count,
+                niche_preset=req.niche_preset,
+                custom_prompt=req.custom_prompt,
+                gemini_api_key=req.gemini_api_key,
+                gemini_model=req.gemini_model,
+            )
+
+            packs = analysis.shorts or []
+            accepted_job_ids: list[str] = []
+            pack_results: list[QueuePackResult] = []
+
+            for pk in packs:
+                vm = pk.viral_metrics
+                score = int(vm.overall_score) if vm else int(pk.score or 0)
+                prob = int(vm.viral_probability) if vm else score
+                grade = vm.grade if vm else ("A" if score >= 78 else "B")
+                ok = score >= req.min_viral_score and len(pk.clips) > 0
+
+                pr = QueuePackResult(
+                    pack_id=pk.pack_id,
+                    short_title=pk.short_title,
+                    score=score,
+                    viral_probability=prob,
+                    grade=grade,
+                    accepted=ok,
+                    status="queued" if ok else "skipped",
+                )
+                if ok:
+                    r_req = RenderRequest(
+                        url=bundle["video"].url,
+                        video_id=bundle["video"].video_id,
+                        video_title=bundle["video"].title,
+                        short_title=pk.short_title or bundle["video"].title,
+                        source_type="youtube",
+                        video_duration=bundle["video"].duration,
+                        clips=[RenderClipInput(start=c.start, end=c.end, title=c.title) for c in pk.clips],
+                        aspect_ratio=req.aspect_ratio,
+                        crop_mode=req.crop_mode,
+                        burn_subtitles=req.burn_subtitles and bool(bundle["transcript"]),
+                        subtitle_style=req.subtitle_style,
+                        subtitle_position=req.subtitle_position,
+                        subtitle_scale=req.subtitle_scale,
+                        subtitle_font=req.subtitle_font,
+                        subtitle_accent_color=req.subtitle_accent_color,
+                        subtitle_animation=req.subtitle_animation,
+                        subtitle_smart_highlight=req.subtitle_smart_highlight,
+                        subtitle_auto_emoji=req.subtitle_auto_emoji,
+                        remove_silence=req.remove_silence,
+                        silence_threshold_db=req.silence_threshold_db,
+                        min_silence_sec=req.min_silence_sec,
+                        audio_crossfade=req.audio_crossfade,
+                        loudnorm=req.loudnorm,
+                        music_file=req.music_file,
+                        music_volume_db=req.music_volume_db,
+                        music_ducking=req.music_ducking,
+                        watermark_file=req.watermark_file,
+                        watermark_position=req.watermark_position,
+                        watermark_opacity=req.watermark_opacity,
+                        watermark_scale=req.watermark_scale,
+                        encoder_mode=req.encoder_mode,
+                        partial_download=req.partial_download,
+                        cookies_browser=req.cookies_browser,
+                        proxy_url=req.proxy_url,
+                        description=pk.description,
+                        hashtags=pk.hashtags,
+                        pinned_comment=pk.pinned_comment,
+                        viral_metrics=pk.viral_metrics,
+                        uniqualization=req.uniqualization,
+                        transcript=bundle["transcript"],
+                    )
+                    rj = _enqueue_render_job(r_req, batch_id=queue_id, pack_id=pk.pack_id)
+                    pr.job_id = rj.job_id
+                    accepted_job_ids.append(rj.job_id)
+                pack_results.append(pr)
+
+            with QUEUE_LOCK:
+                item.packs = pack_results
+                qjob.accepted_count += len(accepted_job_ids)
+                qjob.skipped_count += sum(1 for p in pack_results if not p.accepted)
+                if not accepted_job_ids:
+                    item.status = "skipped"
+                    item.stage = f"Отсеяно по порогу (все ролики < {req.min_viral_score}/100)"
+                else:
+                    item.status = "rendering"
+                    item.stage = f"Сборка {len(accepted_job_ids)} отобранных шортсов..."
+
+            # Wait for accepted renders of this video to complete before moving to next URL
+            if accepted_job_ids:
+                while True:
+                    all_finished = True
+                    with QUEUE_LOCK:
+                        _sync_queue_pack_statuses(qjob)
+                        for p in item.packs:
+                            if p.job_id and p.status not in ("done", "error"):
+                                all_finished = False
+                    if all_finished:
+                        break
+                    time.sleep(0.75)
+
+                with QUEUE_LOCK:
+                    _sync_queue_pack_statuses(qjob)
+                    ok_renders = sum(1 for p in item.packs if p.status == "done")
+                    item.status = "done" if ok_renders > 0 else "error"
+                    item.stage = f"Готово: собрано {ok_renders} из {len(accepted_job_ids)}"
+        except Exception as exc:
+            with QUEUE_LOCK:
+                item.status = "error"
+                item.error = str(exc)
+                item.stage = "Ошибка обработки ссылки"
+        finally:
+            with QUEUE_LOCK:
+                qjob.processed_urls += 1
+                _sync_queue_pack_statuses(qjob)
+
+    with QUEUE_LOCK:
+        _sync_queue_pack_statuses(qjob)
+        qjob.status = "done"
+
+
+@app.post("/api/queue/batch", response_model=BatchQueueJob)
+def api_start_batch_queue(req: BatchQueueRequest) -> BatchQueueJob:
+    clean_urls: list[str] = []
+    seen: set[str] = set()
+    for raw in req.urls:
+        u = (raw or "").strip()
+        if u and u not in seen:
+            seen.add(u)
+            clean_urls.append(u)
+    clean_urls = clean_urls[:10]
+    if not clean_urls:
+        raise HTTPException(status_code=400, detail="Добавьте хотя бы одну ссылку YouTube в очередь.")
+
+    queue_id = f"q_{uuid.uuid4().hex[:8]}"
+    qjob = BatchQueueJob(
+        queue_id=queue_id,
+        status="queued",
+        min_viral_score=req.min_viral_score,
+        total_urls=len(clean_urls),
+        items=[QueueVideoItem(url=u) for u in clean_urls],
+        created_at=datetime.now(timezone.utc).isoformat(),
+    )
+    with QUEUE_LOCK:
+        QUEUE_JOBS[queue_id] = qjob
+
+    t = threading.Thread(target=_run_batch_queue, args=(queue_id, req), daemon=True)
+    t.start()
+    return qjob
+
+
+@app.get("/api/queue/{queue_id}", response_model=BatchQueueJob)
+def api_get_batch_queue(queue_id: str) -> BatchQueueJob:
+    safe = _safe_id(queue_id)
+    with QUEUE_LOCK:
+        qjob = QUEUE_JOBS.get(safe)
+        if qjob is None:
+            raise HTTPException(status_code=404, detail="Очередь не найдена.")
+        _sync_queue_pack_statuses(qjob)
+        return qjob.model_copy(deep=True)
 
 
 if STATIC_DIR.exists():

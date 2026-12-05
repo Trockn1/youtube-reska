@@ -243,6 +243,9 @@ class UniqualizationOptions(BaseModel):
     audio_pitch: bool = True
     progress_bar: bool = True
     top_hook_banner: bool = False
+    hook_banner_duration: float = Field(default=3.0, ge=1.0, le=60.0)
+    sfx_transitions: bool = True
+    seamless_loop: bool = False
     strip_metadata: bool = True
     satisfying_bg: SatisfyingBgMode = "off"
     satisfying_split: SatisfyingSplitRatio = "50_50"
@@ -272,6 +275,8 @@ class RenderRequest(BaseModel):
     subtitle_font: str = "Arial"
     subtitle_accent_color: str = "#FFE500"
     subtitle_animation: bool = True
+    subtitle_smart_highlight: bool = True
+    subtitle_auto_emoji: bool = False
     remove_silence: bool = False
     silence_threshold_db: float = Field(default=-32.0, ge=-50.0, le=-15.0)
     min_silence_sec: float = Field(default=0.55, ge=0.25, le=2.0)
@@ -322,6 +327,8 @@ class BatchRenderRequest(BaseModel):
     subtitle_font: str = "Arial"
     subtitle_accent_color: str = "#FFE500"
     subtitle_animation: bool = True
+    subtitle_smart_highlight: bool = True
+    subtitle_auto_emoji: bool = False
     remove_silence: bool = False
     silence_threshold_db: float = Field(default=-32.0, ge=-50.0, le=-15.0)
     min_silence_sec: float = Field(default=0.55, ge=0.25, le=2.0)
@@ -402,3 +409,94 @@ class CacheStats(BaseModel):
     total_mb: float
     max_gb: float
     max_days: int
+
+
+class ChannelProfile(BaseModel):
+    profile_id: str
+    name: str
+    builtin: bool = False
+    settings: dict = Field(default_factory=dict)
+    updated_at: str = ""
+
+
+class SaveProfileRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    settings: dict = Field(default_factory=dict)
+
+
+class BatchQueueRequest(BaseModel):
+    urls: list[str]
+    min_viral_score: int = Field(default=75, ge=0, le=100)
+    target_duration: int = Field(default=55, ge=15, le=60)
+    shorts_count: int = Field(default=2, ge=1, le=5)
+    mode: Literal["auto", "ai", "local"] = "auto"
+    niche_preset: str = "general"
+    custom_prompt: Optional[str] = None
+    gemini_api_key: Optional[str] = None
+    gemini_model: str = DEFAULT_GEMINI_MODEL
+    cookies_browser: Optional[str] = None
+    proxy_url: Optional[str] = None
+    aspect_ratio: Literal["9:16", "16:9"] = "9:16"
+    crop_mode: CropMode = "smart"
+    burn_subtitles: bool = True
+    subtitle_style: SubtitleStyle = "karaoke"
+    subtitle_position: Literal["bottom", "center", "top"] = "bottom"
+    subtitle_scale: Literal["sm", "md", "lg"] = "md"
+    subtitle_font: str = "Arial"
+    subtitle_accent_color: str = "#FFE500"
+    subtitle_animation: bool = True
+    subtitle_smart_highlight: bool = True
+    subtitle_auto_emoji: bool = False
+    remove_silence: bool = False
+    silence_threshold_db: float = Field(default=-32.0, ge=-50.0, le=-15.0)
+    min_silence_sec: float = Field(default=0.55, ge=0.25, le=2.0)
+    audio_crossfade: bool = True
+    loudnorm: bool = False
+    music_file: Optional[str] = None
+    music_volume_db: float = Field(default=-22.0, ge=-40.0, le=-6.0)
+    music_ducking: bool = True
+    watermark_file: Optional[str] = None
+    watermark_position: WatermarkPosition = "top_right"
+    watermark_opacity: float = Field(default=0.75, ge=0.15, le=1.0)
+    watermark_scale: float = Field(default=0.15, ge=0.06, le=0.35)
+    encoder_mode: Literal["auto", "cpu"] = "auto"
+    partial_download: bool = True
+    uniqualization: UniqualizationOptions = Field(default_factory=UniqualizationOptions)
+
+
+class QueuePackResult(BaseModel):
+    pack_id: str
+    short_title: str
+    score: int = 0
+    viral_probability: int = 0
+    grade: str = "B"
+    accepted: bool = False
+    job_id: Optional[str] = None
+    status: str = "pending"
+    progress: int = 0
+    output_url: Optional[str] = None
+    download_filename: Optional[str] = None
+    error: Optional[str] = None
+
+
+class QueueVideoItem(BaseModel):
+    url: str
+    video_id: str = ""
+    title: str = ""
+    status: Literal["queued", "analyzing", "rendering", "done", "skipped", "error"] = "queued"
+    stage: str = "В очереди..."
+    error: Optional[str] = None
+    packs: list[QueuePackResult] = Field(default_factory=list)
+
+
+class BatchQueueJob(BaseModel):
+    queue_id: str
+    status: Literal["queued", "running", "done", "error"]
+    min_viral_score: int = 75
+    total_urls: int = 0
+    processed_urls: int = 0
+    accepted_count: int = 0
+    skipped_count: int = 0
+    rendered_count: int = 0
+    items: list[QueueVideoItem] = Field(default_factory=list)
+    created_at: str = ""

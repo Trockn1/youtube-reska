@@ -995,3 +995,233 @@ def test_satisfying_split_screen_e2e_render_and_health(tmp_path: Path):
     assert out_58.exists() and out_58.stat().st_size > 20_000
     assert 1.5 <= dur2 <= 2.1
     assert meta_58.get("satisfying_mode_used") == "race"
+
+
+def test_animated_hook_smart_highlight_auto_emoji_and_sfx_wav(tmp_path: Path):
+    import wave
+    import numpy as np
+    from backend.sfx_service import generate_transition_sfx_wav
+
+    cues = [
+        TranscriptCue(
+            start=0.2,
+            end=2.6,
+            text="Главный секрет заработка 100% денег",
+            words=[
+                WordTiming(start=0.2, end=0.7, word="Главный"),
+                WordTiming(start=0.7, end=1.2, word="секрет"),
+                WordTiming(start=1.2, end=1.8, word="заработка"),
+                WordTiming(start=1.8, end=2.2, word="100%"),
+                WordTiming(start=2.2, end=2.6, word="денег"),
+            ],
+        )
+    ]
+    ass_path = tmp_path / "smart_emoji.ass"
+    res = generate_ass_overlay(
+        clips=[RenderClipInput(start=0.0, end=5.0)],
+        transcript=cues,
+        aspect_ratio="9:16",
+        ass_path=ass_path,
+        subtitle_style="hormozi",
+        subtitle_font="Impact",
+        subtitle_accent_color="#FFE500",
+        subtitle_animation=True,
+        subtitle_smart_highlight=True,
+        subtitle_auto_emoji=True,
+        top_hook_text="ПОЧЕМУ 90% ТЕРЯЮТ ДЕНЬГИ",
+        hook_banner_duration=3.0,
+        final_duration=5.0,
+    )
+    assert res is not None and res.exists()
+    text = res.read_text(encoding="utf-8")
+    # Animated 3s hook banner ends at 0:00:03.00 (not 5.00) with fad + scale pop
+    assert "Dialogue: 1,0:00:00.00,0:00:03.00,HookBanner" in text
+    assert r"\fad(160,340)" in text
+    # Complementary neon green (&H0014FF39) highlights power words / 100%
+    assert "&H0014FF39&" in text
+    # Auto-emoji injected with Segoe UI Emoji
+    assert "Segoe UI Emoji" in text
+    assert ("💰" in text) or ("🤯" in text)
+
+    # Verify procedural transition SFX WAV (hook pop + cut whoosh)
+    sfx_wav = generate_transition_sfx_wav(
+        out_path=tmp_path / "cuts.sfx.wav",
+        total_duration=4.0,
+        cut_times=[2.0],
+        include_hook_pop=True,
+    )
+    assert sfx_wav is not None and sfx_wav.exists()
+    with wave.open(str(sfx_wav), "rb") as wf:
+        assert wf.getnchannels() == 2
+        assert wf.getframerate() == 48000
+        samples = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2")
+        assert int(np.max(np.abs(samples))) > 3000
+
+
+def test_sfx_micro_zoom_and_seamless_loop_e2e_render(tmp_path: Path):
+    src = _create_synthetic_video(tmp_path / "src_loop.mp4", duration=5.0)
+    cues = [
+        TranscriptCue(start=0.2, end=1.6, text="Секрет успеха 100%"),
+        TranscriptCue(start=2.2, end=3.8, text="Смотри результат ракеты"),
+    ]
+    out = tmp_path / "loop_sfx.mp4"
+    uniq = UniqualizationOptions(
+        enabled=True,
+        preset="custom",
+        zoom_crop=True,
+        color_grade=True,
+        speed=1.0,
+        audio_pitch=False,
+        progress_bar=True,
+        top_hook_banner=True,
+        hook_banner_duration=3.0,
+        sfx_transitions=True,
+        seamless_loop=True,
+    )
+    dur = render_short_video(
+        source_path=src,
+        clips=[
+            RenderClipInput(start=0.0, end=1.8, title="Часть 1"),
+            RenderClipInput(start=2.0, end=3.9, title="Часть 2"),
+        ],
+        output_path=out,
+        aspect_ratio="9:16",
+        crop_mode="crop",
+        burn_subtitles=True,
+        subtitle_style="hormozi",
+        subtitle_smart_highlight=True,
+        subtitle_auto_emoji=True,
+        uniqualization=uniq,
+        short_title="СЕКРЕТ 100%",
+        transcript=cues,
+    )
+    assert out.exists() and out.stat().st_size > 18_000
+    # 1.8 + 1.9 = 3.7s minus 0.35s seamless loop crossfade = ~3.35s
+    assert 3.1 <= dur <= 3.55
+    assert not out.with_suffix(".sfx.wav").exists()
+    assert not out.with_suffix(".ffscript").exists()
+    assert not out.with_suffix(".ass").exists()
+
+
+def test_channel_profiles_and_batch_url_queue_filtering(tmp_path: Path, monkeypatch):
+    import time as _time
+    import backend.main as main_mod
+    from backend.models import AnalyzeResponse, ShortPack, ViralMetrics
+
+    monkeypatch.setattr(main_mod, "PROFILES_FILE", tmp_path / "profiles.json")
+    client = TestClient(app)
+
+    # 1) Channel Profiles CRUD
+    r_list = client.get("/api/profiles")
+    assert r_list.status_code == 200
+    builtins = r_list.json()
+    assert len(builtins) >= 4
+    assert any(p["profile_id"] == "builtin_hormozi" for p in builtins)
+
+    r_save = client.post(
+        "/api/profiles",
+        json={"name": "Мой Тест-Канал", "settings": {"subtitleStyle": "hormozi", "subtitleAutoEmoji": True}},
+    )
+    assert r_save.status_code == 200
+    saved = r_save.json()
+    pid = saved["profile_id"]
+    assert saved["name"] == "Мой Тест-Канал"
+
+    r_list2 = client.get("/api/profiles").json()
+    assert any(p["profile_id"] == pid for p in r_list2)
+
+    # Builtin profiles cannot be deleted
+    assert client.delete("/api/profiles/builtin_hormozi").status_code == 400
+    # Custom profile can be deleted
+    assert client.delete(f"/api/profiles/{pid}").status_code == 200
+
+    # 2) Batch URL Queue with Viral Score threshold filtering
+    fake_video = VideoMeta(
+        video_id="qvid1234567",
+        url="https://www.youtube.com/watch?v=qvid1234567",
+        title="Тест очереди",
+        channel="TestCh",
+        duration=120.0,
+        thumbnail="",
+    )
+
+    def _fake_bundle(url, **kwargs):
+        return {"video": fake_video, "transcript": [], "heatmap": [], "chapters": []}
+
+    def _fake_analyze(**kwargs):
+        p_high = ShortPack(
+            pack_id="pk_high",
+            short_title="Топовый момент",
+            summary="Огонь",
+            score=88,
+            clips=[ClipSegment(id="c1", start=10, end=35, title="Хук", reason="Сильный", score=88)],
+            viral_metrics=ViralMetrics(overall_score=88, viral_probability=85, grade="A", verdict="Высокий потенциал"),
+        )
+        p_low = ShortPack(
+            pack_id="pk_low",
+            short_title="Слабый момент",
+            summary="Скучно",
+            score=58,
+            clips=[ClipSegment(id="c2", start=50, end=70, title="Слабый", reason="Ровный", score=58)],
+            viral_metrics=ViralMetrics(overall_score=58, viral_probability=45, grade="C", verdict="Средний"),
+        )
+        return AnalyzeResponse(
+            video=fake_video,
+            analysis_mode_used="local",
+            short_title="Топовый момент",
+            overall_summary="",
+            clips=p_high.clips,
+            shorts=[p_high, p_low],
+        )
+
+    def _fake_enqueue(req, batch_id=None, pack_id=None):
+        jid = f"qjob_{pack_id}"
+        rj = main_mod.RenderJob(
+            job_id=jid,
+            batch_id=batch_id,
+            pack_id=pack_id,
+            status="done",
+            progress=100,
+            stage="Готово",
+            output_url=f"/api/videos/{jid}.mp4",
+            download_filename=f"{jid}.mp4",
+            short_title=req.short_title,
+            video_title=req.video_title,
+            video_id=req.video_id,
+        )
+        with main_mod.JOBS_LOCK:
+            main_mod.JOBS[jid] = rj
+        return rj
+
+    monkeypatch.setattr(main_mod, "fetch_video_bundle", _fake_bundle)
+    monkeypatch.setattr(main_mod, "analyze_video", _fake_analyze)
+    monkeypatch.setattr(main_mod, "_enqueue_render_job", _fake_enqueue)
+
+    r_q = client.post(
+        "/api/queue/batch",
+        json={
+            "urls": ["https://www.youtube.com/watch?v=qvid1234567"],
+            "min_viral_score": 75,
+            "shorts_count": 2,
+        },
+    )
+    assert r_q.status_code == 200
+    qid = r_q.json()["queue_id"]
+
+    final_q = None
+    for _ in range(30):
+        res_q = client.get(f"/api/queue/{qid}").json()
+        if res_q["status"] == "done":
+            final_q = res_q
+            break
+        _time.sleep(0.1)
+
+    assert final_q is not None
+    assert final_q["processed_urls"] == 1
+    assert final_q["accepted_count"] == 1
+    assert final_q["skipped_count"] == 1
+    assert final_q["rendered_count"] == 1
+    packs = final_q["items"][0]["packs"]
+    assert len(packs) == 2
+    assert packs[0]["accepted"] is True and packs[0]["status"] == "done"
+    assert packs[1]["accepted"] is False and packs[1]["status"] == "skipped"
