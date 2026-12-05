@@ -1388,23 +1388,23 @@ def _run_batch_queue(queue_id: str, req: BatchQueueRequest) -> None:
             item.stage = "Загрузка данных и анализ моментов..."
 
         try:
-            bundle = fetch_video_bundle(
+            video, transcript, heatmap, chapters = fetch_video_bundle(
                 item.url,
                 cookies_browser=req.cookies_browser,
                 proxy_url=req.proxy_url,
                 cookies_file=cookies_file,
             )
             with QUEUE_LOCK:
-                item.video_id = bundle["video"].video_id
-                item.title = bundle["video"].title
+                item.video_id = video.video_id
+                item.title = video.title
                 item.stage = "Оценка виральности (0–100)..."
 
             _, _, _, _, _, packs = asyncio.run(
                 analyze_video(
-                    video=bundle["video"],
-                    transcript=bundle["transcript"],
-                    heatmap=bundle["heatmap"],
-                    chapters=bundle["chapters"],
+                    video=video,
+                    transcript=transcript,
+                    heatmap=heatmap,
+                    chapters=chapters,
                     target_duration=req.target_duration,
                     mode=req.mode,
                     shorts_count=req.shorts_count,
@@ -1436,16 +1436,16 @@ def _run_batch_queue(queue_id: str, req: BatchQueueRequest) -> None:
                 )
                 if ok:
                     r_req = RenderRequest(
-                        url=bundle["video"].url,
-                        video_id=bundle["video"].video_id,
-                        video_title=bundle["video"].title,
-                        short_title=pk.short_title or bundle["video"].title,
+                        url=video.url,
+                        video_id=video.video_id,
+                        video_title=video.title,
+                        short_title=pk.short_title or video.title,
                         source_type="youtube",
-                        video_duration=bundle["video"].duration,
+                        video_duration=video.duration,
                         clips=[RenderClipInput(start=c.start, end=c.end, title=c.title) for c in pk.clips],
                         aspect_ratio=req.aspect_ratio,
                         crop_mode=req.crop_mode,
-                        burn_subtitles=req.burn_subtitles and bool(bundle["transcript"]),
+                        burn_subtitles=req.burn_subtitles and bool(transcript),
                         subtitle_style=req.subtitle_style,
                         subtitle_position=req.subtitle_position,
                         subtitle_scale=req.subtitle_scale,
@@ -1475,7 +1475,7 @@ def _run_batch_queue(queue_id: str, req: BatchQueueRequest) -> None:
                         pinned_comment=pk.pinned_comment,
                         viral_metrics=pk.viral_metrics,
                         uniqualization=req.uniqualization,
-                        transcript=bundle["transcript"],
+                        transcript=transcript,
                     )
                     rj = _enqueue_render_job(r_req, batch_id=queue_id, pack_id=pk.pack_id)
                     pr.job_id = rj.job_id
@@ -1752,16 +1752,12 @@ def _run_autopilot_pipeline(
             chapters = []
         else:
             _set_run(status="analyzing", progress=10, stage="Загрузка видео и чистка субтитров...")
-            bundle = fetch_video_bundle(
+            video, transcript, heatmap, chapters = fetch_video_bundle(
                 req.url,
                 cookies_browser=req.cookies_browser,
                 proxy_url=req.proxy_url,
                 cookies_file=cookies_file,
             )
-            video = bundle["video"]
-            transcript = bundle["transcript"]
-            heatmap = bundle["heatmap"]
-            chapters = bundle["chapters"]
 
         _set_run(video=video, progress=20, stage="Поиск лучших моментов без интро и мусора...")
 

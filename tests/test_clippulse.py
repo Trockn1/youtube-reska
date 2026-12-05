@@ -1146,7 +1146,7 @@ def test_channel_profiles_and_batch_url_queue_filtering(tmp_path: Path, monkeypa
     )
 
     def _fake_bundle(url, **kwargs):
-        return {"video": fake_video, "transcript": [], "heatmap": [], "chapters": []}
+        return fake_video, [], [], []
 
     async def _fake_analyze(**kwargs):
         p_high = ShortPack(
@@ -1319,3 +1319,87 @@ def test_autopilot_smart_packaging_and_upload_e2e(tmp_path: Path, monkeypatch):
     assert it["output_url"]
     assert it["satisfying_mode"] is not None
     assert (main_mod.OUTPUT_DIR / f"{it['job_id']}.mp4").exists()
+
+
+def test_autopilot_youtube_url_path_and_backend_contract_audit(tmp_path: Path, monkeypatch):
+    import ast
+    import inspect
+    import time as _time
+    import backend.main as main_mod
+    import backend.youtube_service as ys
+    import backend.analyzer as az
+    import backend.renderer as rn
+    import backend.whisper_service as ws
+    import backend.reframe_service as rf
+    import backend.sfx_service as sfx
+    import backend.satisfying_bg as sb
+
+    # 1) Static AST contract audit: every call across backend/*.py must bind cleanly to real signatures
+    funcs = {}
+    for mod in (ys, az, rn, ws, rf, sfx, sb):
+        for name, fn in inspect.getmembers(mod, inspect.isfunction):
+            if fn.__module__ == mod.__name__ and not name.startswith("_"):
+                funcs[name] = inspect.signature(fn)
+
+    for py in Path("backend").glob("*.py"):
+        tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in funcs:
+                has_star = any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords)
+                if not has_star:
+                    pos = [object() for _ in node.args]
+                    kw = {k.arg: object() for k in node.keywords if k.arg is not None}
+                    funcs[node.func.id].bind(*pos, **kw)
+
+    # 2) Exercise YouTube URL Autopilot path with real 4-tuple return from fetch_video_bundle
+    monkeypatch.setattr(main_mod, "OUTPUT_DIR", tmp_path / "out")
+    monkeypatch.setattr(main_mod, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(main_mod, "is_whisper_available", lambda: False)
+    main_mod.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    main_mod.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+    src = _create_synthetic_video(tmp_path / "yt_sample.mp4", duration=4.0)
+    fake_meta = VideoMeta(
+        video_id="ytauto12345",
+        url="https://www.youtube.com/watch?v=ytauto12345",
+        title="AMONG US Тест Автопилота",
+        channel="TestCh",
+        duration=4.0,
+        thumbnail="",
+        has_transcript=True,
+        transcript_language="ru",
+        transcript_source="youtube",
+    )
+    fake_tx = [
+        TranscriptCue(start=0.2, end=2.0, text="Главный секрет победы 100%!"),
+        TranscriptCue(start=2.1, end=3.8, text="Смотри этот поворот до конца!"),
+    ]
+
+    monkeypatch.setattr(main_mod, "fetch_video_bundle", lambda *a, **kw: (fake_meta, fake_tx, [], []))
+    monkeypatch.setattr(
+        main_mod,
+        "download_clips_media",
+        lambda url, video_id, clips, **kw: [(src, float(c.start), float(c.end)) for c in clips],
+    )
+
+    client = TestClient(app)
+    r = client.post(
+        "/api/autopilot",
+        json={"url": fake_meta.url, "style": "auto", "shorts_count": 1, "target_duration": 30},
+    )
+    assert r.status_code == 200
+    run_id = r.json()["run_id"]
+
+    final_run = None
+    for _ in range(120):
+        rr = client.get(f"/api/autopilot/{run_id}").json()
+        if rr["status"] in ("done", "error"):
+            final_run = rr
+            break
+        _time.sleep(0.25)
+
+    assert final_run is not None
+    assert final_run["status"] == "done", f"YouTube Autopilot failed: {final_run.get('error')}"
+    assert len(final_run["items"]) == 1
+    assert final_run["items"][0]["status"] == "done"
+    assert (main_mod.OUTPUT_DIR / f"{final_run['items'][0]['job_id']}.mp4").exists()
