@@ -29,6 +29,19 @@ if (-not (Test-Path $venvPython)) {
     & $venvPython -m pip install -r requirements.txt
 }
 
+# Stop any previous ClipPulse uvicorn process occupying the target port
+$existing = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+if ($existing) {
+    foreach ($conn in $existing) {
+        $proc = Get-Process -Id $conn.OwningProcess -ErrorAction SilentlyContinue
+        if ($proc -and $proc.ProcessName -like "python*") {
+            Write-Host "[ClipPulse] Останавливаем предыдущий экземпляр (PID $($proc.Id)) на порту $Port..." -ForegroundColor Yellow
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 400
+        }
+    }
+}
+
 $uvicornArgs = @("-m", "uvicorn", "backend.main:app", "--host", $HostAddr, "--port", "$Port")
 if ($Reload) {
     $uvicornArgs += "--reload"

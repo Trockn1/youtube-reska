@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -95,15 +96,19 @@ def _resolve_encoder_args(ffmpeg_exe: str, encoder_mode: str = "auto") -> tuple[
 
 
 def _probe_has_audio(ffmpeg_exe: str, source_path: Path) -> bool:
-    proc = subprocess.run(
-        [ffmpeg_exe, "-hide_banner", "-i", str(source_path)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    return "Audio:" in (proc.stderr or "")
+    try:
+        proc = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-i", str(source_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        return "Audio:" in (proc.stderr or "")
+    except Exception:
+        return True
 
 
 def _format_ass_time(seconds: float) -> str:
@@ -950,7 +955,7 @@ def render_short_video(
                 audio_out=sat_aud_candidate,
                 fps=30,
                 ffmpeg_exe=ffmpeg_exe,
-                encoder_args=encoder_args,
+                encoder_args=None,
                 progress_cb=progress_cb,
             )
             if meta_out is not None:
@@ -1338,7 +1343,9 @@ def render_short_video(
 
         for attempt_idx, (enc_name, enc_args) in enumerate(attempts):
             run_cmd = [
-                *base_cmd,
+                base_cmd[0],
+                "-nostdin",
+                *base_cmd[1:],
                 *enc_args,
                 "-movflags",
                 "+faststart",
@@ -1359,7 +1366,7 @@ def render_short_video(
 
             proc = subprocess.Popen(
                 run_cmd,
-                stdout=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
@@ -1367,28 +1374,80 @@ def render_short_video(
                 bufsize=1,
             )
 
-            stderr_tail: list[str] = []
-            assert proc.stderr is not None
-            for line in proc.stderr:
-                stderr_tail.append(line.rstrip())
-                if len(stderr_tail) > 40:
-                    stderr_tail.pop(0)
-                m = time_re.search(line)
-                if m and progress_cb and output_duration > 0:
-                    cur_s = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
-                    frac = min(1.0, max(0.0, cur_s / output_duration))
-                    pct = int(encode_start_pct + frac * encode_span)
-                    if use_satisfying:
-                        stage_label = "Склейка Split-Screen + физика..."
-                    elif uniq_on and ass_path:
-                        stage_label = "Уникализация + субтитры..."
-                    elif ass_path:
-                        stage_label = "Наложение субтитров..."
-                    else:
-                        stage_label = "Склейка и рендер видео..."
-                    progress_cb(pct, f"{stage_label} ({int(frac * 100)}%)")
+            # Watchdog prevents FFmpeg from ever hanging indefinitely on a stalled GPU/filtergraph
+            watch_stop = threading.Event()
+            max_total_s = max(180.0, output_duration * 6.0 + 90.0)
+            stall_limit_s = 90.0
+            watch_state = {
+                "start": time.monotonic(),
+                "last_io": time.monotonic(),
+                "killed_reason": None,
+            }
 
-            ret = proc.wait()
+            def _ffmpeg_watchdog() -> None:
+                while not watch_stop.wait(2.0):
+                    if proc.poll() is not None:
+                        return
+                    now = time.monotonic()
+                    if now - watch_state["last_io"] > stall_limit_s:
+                        watch_state["killed_reason"] = f"FFmpeg перестал отвечать более {int(stall_limit_s)}с"
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        return
+                    if now - watch_state["start"] > max_total_s:
+                        watch_state["killed_reason"] = f"Превышен лимит времени рендера ({int(max_total_s)}с)"
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        return
+
+            wd_thread = threading.Thread(target=_ffmpeg_watchdog, daemon=True)
+            wd_thread.start()
+
+            stderr_tail: list[str] = []
+            try:
+                assert proc.stderr is not None
+                for line in proc.stderr:
+                    watch_state["last_io"] = time.monotonic()
+                    stderr_tail.append(line.rstrip())
+                    if len(stderr_tail) > 40:
+                        stderr_tail.pop(0)
+                    m = time_re.search(line)
+                    if m and progress_cb and output_duration > 0:
+                        cur_s = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+                        frac = min(1.0, max(0.0, cur_s / output_duration))
+                        pct = int(encode_start_pct + frac * encode_span)
+                        if use_satisfying:
+                            stage_label = "Склейка Split-Screen + физика..."
+                        elif uniq_on and ass_path:
+                            stage_label = "Уникализация + субтитры..."
+                        elif ass_path:
+                            stage_label = "Наложение субтитров..."
+                        else:
+                            stage_label = "Склейка и рендер видео..."
+                        progress_cb(pct, f"{stage_label} ({int(frac * 100)}%)")
+
+                ret = proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+                ret = -1
+                stderr_tail.append("FFmpeg завершён принудительно по таймауту.")
+            finally:
+                watch_stop.set()
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
+
+            if watch_state["killed_reason"]:
+                stderr_tail.append(watch_state["killed_reason"])
+
             if ret == 0 and output_path.exists() and output_path.stat().st_size > 1000:
                 return round(output_duration, 2)
             last_tail = "\n".join(stderr_tail[-12:])

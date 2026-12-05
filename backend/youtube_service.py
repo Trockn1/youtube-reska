@@ -419,6 +419,7 @@ def fetch_video_bundle(
         "noplaylist": True,
         "extract_flat": False,
         "socket_timeout": 20,
+        "extractor_retries": 2,
     }
     _apply_ytdlp_auth_opts(ydl_opts, cookies_browser=cookies_browser, proxy_url=proxy_url, cookies_file=cookies_file)
 
@@ -603,16 +604,22 @@ def download_video_cached(
     lock = _get_lock(f"full:{safe_id}")
     with lock:
         prune_cache(cache_dir, keep_paths={target_mp4})
+        ffmpeg_exe = get_ffmpeg_exe()
         if target_mp4.exists() and target_mp4.stat().st_size > 100_000:
+            if _probe_media_duration(ffmpeg_exe, target_mp4) is not None:
+                try:
+                    target_mp4.touch()
+                except OSError:
+                    pass
+                if progress_cb:
+                    progress_cb(45, "Видео найдено в локальном кэше...")
+                return target_mp4
+            # Corrupted or truncated cached file — remove and re-download cleanly
             try:
-                target_mp4.touch()
+                target_mp4.unlink(missing_ok=True)
             except OSError:
                 pass
-            if progress_cb:
-                progress_cb(45, "Видео найдено в локальном кэше...")
-            return target_mp4
 
-        ffmpeg_exe = get_ffmpeg_exe()
         outtmpl = str(cache_dir / f"{safe_id}.%(ext)s")
 
         stream_state = {"done_count": 0}
@@ -658,6 +665,8 @@ def download_video_cached(
             "socket_timeout": 20,
             "retries": 3,
             "fragment_retries": 3,
+            "extractor_retries": 2,
+            "file_access_retries": 3,
             "concurrent_fragment_downloads": 4,
             "http_chunk_size": 10 * 1024 * 1024,
         }
@@ -959,15 +968,20 @@ def download_clips_media(
     safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", video_id)
     full_mp4 = cache_dir / f"{safe_id}.mp4"
 
-    # Reuse full cache immediately if already downloaded
+    # Reuse full cache immediately if already downloaded and valid
     if full_mp4.exists() and full_mp4.stat().st_size > 100_000:
+        if _probe_media_duration(get_ffmpeg_exe(), full_mp4) is not None:
+            try:
+                full_mp4.touch()
+            except OSError:
+                pass
+            if progress_cb:
+                progress_cb(45, "Видео найдено в локальном кэше...")
+            return [(full_mp4, float(c.start), float(c.end)) for c in clips]
         try:
-            full_mp4.touch()
+            full_mp4.unlink(missing_ok=True)
         except OSError:
             pass
-        if progress_cb:
-            progress_cb(45, "Видео найдено в локальном кэше...")
-        return [(full_mp4, float(c.start), float(c.end)) for c in clips]
 
     total_clips_dur = sum(max(0.0, float(c.end) - float(c.start)) for c in clips)
     should_partial = (
@@ -1128,6 +1142,8 @@ def download_audio_cached(
             "socket_timeout": 20,
             "retries": 3,
             "fragment_retries": 3,
+            "extractor_retries": 2,
+            "file_access_retries": 3,
             "http_chunk_size": 10 * 1024 * 1024,
         }
         _apply_ytdlp_auth_opts(ydl_opts, cookies_browser=cookies_browser, proxy_url=proxy_url, cookies_file=cookies_file)

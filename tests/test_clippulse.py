@@ -1476,3 +1476,61 @@ def test_download_clips_media_timeout_and_full_download_strategy(tmp_path: Path,
     assert called_full["count"] == 1
     assert res == [(fallback_mp4, 120.0, 140.0), (fallback_mp4, 900.0, 925.0)]
     assert any("прямое скачивание" in m.lower() for m in progress_msgs)
+
+
+def test_satisfying_broken_pipe_fallback_and_autopilot_disk_persistence(tmp_path: Path, monkeypatch):
+    import backend.main as main_mod
+    import backend.satisfying_bg as sb
+    from backend.models import AutopilotRun
+
+    # 1) If GPU encoder pipe fails with BrokenPipeError on frame 0, generate_satisfying_media falls back to libx264 cleanly
+    real_popen = sb.subprocess.Popen
+    calls = {"n": 0}
+
+    def _flaky_popen(cmd, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1 and "h264_nvenc" in cmd:
+            # Simulate immediate NVENC session-limit exit so stdin.write hits BrokenPipeError
+            import sys
+            return real_popen([sys.executable, "-c", "import sys; sys.exit(1)"], **kwargs)
+        return real_popen(cmd, **kwargs)
+
+    monkeypatch.setattr(sb.subprocess, "Popen", _flaky_popen)
+    vid_out = tmp_path / "sat_fallback.mp4"
+    aud_out = tmp_path / "sat_fallback.wav"
+    mode_used, v_path, a_path = sb.generate_satisfying_media(
+        mode="rings",
+        width=320,
+        height=240,
+        duration=1.0,
+        video_out=vid_out,
+        audio_out=aud_out,
+        fps=15,
+        ffmpeg_exe=get_ffmpeg_exe(),
+        encoder_args=["-c:v", "h264_nvenc", "-preset", "p2", "-cq", "23", "-pix_fmt", "yuv420p"],
+        seed=42,
+    )
+    assert mode_used == "rings"
+    assert calls["n"] == 2  # 1st failed GPU attempt + 2nd clean CPU libx264 fallback
+    assert v_path.exists() and v_path.stat().st_size > 1000
+
+    # 2) Finished Autopilot runs survive server restart via OUTPUT_DIR persistence & don't pollute /api/history
+    monkeypatch.setattr(main_mod, "OUTPUT_DIR", tmp_path / "out")
+    main_mod.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    saved_run = AutopilotRun(
+        run_id="auto_persist1",
+        status="done",
+        progress=100,
+        stage="Готово!",
+        style="auto",
+        created_at="2026-12-06T00:00:00+00:00",
+    )
+    main_mod._save_autopilot_run_to_disk(saved_run)
+    with main_mod.AUTOPILOT_LOCK:
+        main_mod.AUTOPILOT_RUNS.pop("auto_persist1", None)
+
+    client = TestClient(app)
+    r_get = client.get("/api/autopilot/auto_persist1")
+    assert r_get.status_code == 200
+    assert r_get.json()["status"] == "done"
+    assert client.get("/api/history").json() == []

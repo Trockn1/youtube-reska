@@ -121,7 +121,7 @@ async def _no_cache_ui_assets(request, call_next):
 
 JOBS: dict[str, RenderJob] = {}
 JOBS_LOCK = threading.Lock()
-RENDER_SEMAPHORE = threading.Semaphore(3)
+RENDER_SEMAPHORE = threading.Semaphore(2)
 
 TRANSCRIBE_JOBS: dict[str, TranscribeJob] = {}
 TRANSCRIBE_LOCK = threading.Lock()
@@ -361,6 +361,8 @@ def _list_asset_files(directory: Path, exts: set[str]) -> list[str]:
 def _load_saved_history() -> list[RenderJob]:
     items: list[RenderJob] = []
     for meta_file in OUTPUT_DIR.glob("*.json"):
+        if meta_file.name.startswith("autopilot_"):
+            continue
         try:
             data = json.loads(meta_file.read_text(encoding="utf-8"))
             job = RenderJob(**data)
@@ -1703,12 +1705,22 @@ def _choose_autopilot_packaging(
     }
 
 
+def _save_autopilot_run_to_disk(run: AutopilotRun) -> None:
+    try:
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        path = OUTPUT_DIR / f"autopilot_{_safe_id(run.run_id)}.json"
+        path.write_text(run.model_dump_json(indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def _sync_autopilot_run(run: AutopilotRun) -> None:
     if not run.items:
         return
     total_pct = 0
     done_cnt = 0
     err_cnt = 0
+    first_err: Optional[str] = None
     for it in run.items:
         if it.job_id:
             with JOBS_LOCK:
@@ -1730,16 +1742,23 @@ def _sync_autopilot_run(run: AutopilotRun) -> None:
             done_cnt += 1
         elif it.status == "error":
             err_cnt += 1
+            if not first_err and it.error:
+                first_err = it.error
 
     if run.status == "rendering":
         avg = total_pct / max(1, len(run.items))
-        run.progress = min(99, max(35, int(35 + avg * 0.64)))
+        run.progress = min(99, max(42, int(42 + avg * 0.57)))
         run.stage = f"Сборка готовых Shorts: {done_cnt} из {len(run.items)} готово..."
         if done_cnt + err_cnt >= len(run.items):
             run.items.sort(key=lambda x: (x.viral_metrics.overall_score if x.viral_metrics else 0), reverse=True)
             run.status = "done" if done_cnt > 0 else "error"
             run.progress = 100
-            run.stage = f"Готово! Собрано {done_cnt} роликов — выберите лучшие ниже." if done_cnt > 0 else "Не удалось собрать видео."
+            if done_cnt > 0:
+                run.stage = f"Готово! Собрано {done_cnt} роликов — выберите лучшие ниже."
+            else:
+                run.stage = "Не удалось собрать видео."
+                run.error = first_err or "Все задачи рендера завершились с ошибкой."
+            _save_autopilot_run_to_disk(run)
 
 
 def _run_autopilot_pipeline(
@@ -1978,13 +1997,17 @@ def _run_autopilot_pipeline(
 
         _set_run(
             status="rendering",
-            progress=36,
+            progress=42,
             detected_scene=scene_labels.get(scene_profile, ""),
             stage=f"Собираем {len(items)} готовых вариантов Shorts...",
             items=items,
         )
     except Exception as exc:
         _set_run(status="error", progress=100, stage="Ошибка автопилота", error=str(exc))
+        with AUTOPILOT_LOCK:
+            failed_run = AUTOPILOT_RUNS.get(run_id)
+            if failed_run is not None:
+                _save_autopilot_run_to_disk(failed_run)
 
 
 @app.post("/api/autopilot", response_model=AutopilotRun)
@@ -2068,6 +2091,14 @@ def api_get_autopilot(run_id: str) -> AutopilotRun:
     safe = _safe_id(run_id)
     with AUTOPILOT_LOCK:
         run = AUTOPILOT_RUNS.get(safe)
+        if run is None:
+            disk_path = OUTPUT_DIR / f"autopilot_{safe}.json"
+            if disk_path.exists():
+                try:
+                    run = AutopilotRun.model_validate_json(disk_path.read_text(encoding="utf-8"))
+                    AUTOPILOT_RUNS[safe] = run
+                except Exception:
+                    run = None
         if run is None:
             raise HTTPException(status_code=404, detail="Сессия автопилота не найдена.")
         _sync_autopilot_run(run)

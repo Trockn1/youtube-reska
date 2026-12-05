@@ -1764,20 +1764,21 @@ def generate_satisfying_media(
     video_out.parent.mkdir(parents=True, exist_ok=True)
 
     if encoder_args:
-        # Use fastest preset for intermediate physics pipe (re-encoded in main composite)
         enc = list(encoder_args)
         if "h264_nvenc" in enc and "-preset" in enc:
             p_i = enc.index("-preset")
             if p_i + 1 < len(enc):
                 enc[p_i + 1] = "p1"
     else:
-        enc = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-pix_fmt", "yuv420p"]
+        # Fast CPU ultrafast for intermediate 640x568 physics pipe: 300+ FPS and consumes 0 GPU NVENC sessions!
+        enc = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p"]
     cmd = [
         ffmpeg_exe,
         "-y",
         "-hide_banner",
         "-loglevel",
         "error",
+        "-nostdin",
         "-f",
         "rawvideo",
         "-vcodec",
@@ -1794,7 +1795,7 @@ def generate_satisfying_media(
         str(video_out),
     ]
 
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     assert proc.stdin is not None
     glow_w, glow_h = max(24, width // 6), max(24, height // 6)
     label = SATISFYING_MODES[resolved]["short"]
@@ -1802,6 +1803,7 @@ def generate_satisfying_media(
     glow = np.zeros((height, width, 3), dtype=np.uint8)
     canvas_view = memoryview(canvas)
 
+    pipe_broken = False
     try:
         for frame_idx in range(total_frames):
             sim.step(dt)
@@ -1815,19 +1817,35 @@ def generate_satisfying_media(
             bloom = cv2.resize(small_glow, (width, height), interpolation=cv2.INTER_LINEAR)
             cv2.addWeighted(canvas, 1.0, bloom, 0.42, 0, dst=canvas)
 
-            proc.stdin.write(canvas_view)
+            try:
+                proc.stdin.write(canvas_view)
+            except (BrokenPipeError, OSError):
+                pipe_broken = True
+                break
 
             if progress_cb and (frame_idx % 15 == 0 or frame_idx == total_frames - 1):
                 frac = (frame_idx + 1) / total_frames
                 pct = int(50 + frac * 14)  # 50%..64% before main FFmpeg composite
                 progress_cb(pct, f"Генерация физики «{label}» ({int(frac * 100)}%)...")
 
-        proc.stdin.close()
-        stderr_bytes = proc.stderr.read() if proc.stderr else b""
-        ret = proc.wait()
-        if ret != 0 or not video_out.exists():
-            # Automatic fallback to ultrafast CPU libx264 if GPU pipe failed
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            _, stderr_bytes = proc.communicate(timeout=45)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            _, stderr_bytes = proc.communicate(timeout=5)
+        ret = proc.returncode
+
+        if pipe_broken or ret != 0 or not video_out.exists() or video_out.stat().st_size < 1000:
+            # Automatic fallback to ultrafast CPU libx264 if GPU pipe failed or hit NVENC session limit
             if encoder_args and "libx264" not in encoder_args:
+                try:
+                    video_out.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 return generate_satisfying_media(
                     mode=resolved,
                     width=width,
@@ -1841,13 +1859,19 @@ def generate_satisfying_media(
                     seed=seed,
                     progress_cb=progress_cb,
                 )
-            err = stderr_bytes.decode("utf-8", errors="replace")[-300:]
-            raise RuntimeError(f"Ошибка рендера физической анимации ({resolved}): {err}")
+            err = (stderr_bytes or b"").decode("utf-8", errors="replace")[-300:]
+            raise RuntimeError(f"Ошибка рендера физической анимации ({resolved}): {err or 'pipe interrupted'}")
     finally:
         if proc.stdin and not proc.stdin.closed:
             try:
                 proc.stdin.close()
             except OSError:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            except Exception:
                 pass
 
     written_audio: Optional[Path] = None

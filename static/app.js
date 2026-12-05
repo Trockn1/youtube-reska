@@ -3302,17 +3302,39 @@
 
   function pollBatchJobs() {
     if (state.batchPollTimer) clearInterval(state.batchPollTimer);
+    let netFails = 0;
 
     const tick = async () => {
       let pending = 0;
+      let anyOk = false;
       for (let i = 0; i < state.batchJobs.length; i++) {
         const cur = state.batchJobs[i];
         if (cur.status === "done" || cur.status === "error") continue;
         pending++;
         try {
           const r = await fetch(`/api/jobs/${cur.job_id}`);
-          if (r.ok) state.batchJobs[i] = await r.json();
+          if (r.ok) {
+            state.batchJobs[i] = await r.json();
+            anyOk = true;
+          } else if (r.status === 404) {
+            state.batchJobs[i] = { ...cur, status: "error", stage: "Сессия прервана", error: "Задача не найдена (сервер перезапущен)" };
+            anyOk = true;
+          }
         } catch (_) {}
+      }
+
+      if (pending > 0 && !anyOk) {
+        netFails++;
+        if (netFails >= 5) {
+          clearInterval(state.batchPollTimer);
+          state.batchPollTimer = null;
+          els.batchRenderBtn.disabled = false;
+          els.renderBatchPanelBtn.disabled = false;
+          showError(els.renderError, "Потеряна связь с сервером ClipPulse во время пакетного рендера.");
+          return;
+        }
+      } else {
+        netFails = 0;
       }
 
       renderBatchQueue();
@@ -4001,10 +4023,19 @@
 
   function pollBatchQueue(queueId) {
     if (state.queuePollTimer) clearInterval(state.queuePollTimer);
+    let netFails = 0;
     const tick = async () => {
       try {
         const resp = await fetch(`/api/queue/${encodeURIComponent(queueId)}`);
-        if (!resp.ok) return;
+        if (!resp.ok) {
+          if (resp.status === 404 || resp.status >= 500) {
+            clearInterval(state.queuePollTimer);
+            state.queuePollTimer = null;
+            showError(els.analyzeError, "Очередь была прервана (перезапуск сервера). Запустите очередь снова.");
+          }
+          return;
+        }
+        netFails = 0;
         const q = await resp.json();
         state.queueData = q;
         renderQueueDashboard(q);
@@ -4014,7 +4045,14 @@
           loadHistory();
           refreshCacheStats();
         }
-      } catch (_) {}
+      } catch (_) {
+        netFails++;
+        if (netFails >= 5) {
+          clearInterval(state.queuePollTimer);
+          state.queuePollTimer = null;
+          showError(els.analyzeError, "Потеряна связь с сервером ClipPulse во время пакетной очереди.");
+        }
+      }
     };
     tick();
     state.queuePollTimer = setInterval(tick, 1300);
