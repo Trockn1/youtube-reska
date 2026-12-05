@@ -943,17 +943,19 @@ def _score_local_candidates(
 
     if transcript:
         step = max(3.5, window_len / 2.8)
-        cursor = 0.0 if duration < 120 else min(10.0, duration * 0.04)
-        end_limit = duration - 4.0 if duration > 90 else duration
+        # Skip channel intro logos / dead music intros on videos >= 45s
+        min_intro_skip = min(12.0, duration * 0.06) if duration >= 120 else (6.0 if duration >= 65 else (3.0 if duration >= 40 else 0.0))
+        cursor = min_intro_skip
+        end_limit = duration - 6.0 if duration > 90 else duration
 
         while cursor < end_limit - 5.0:
             win_end = min(duration, cursor + window_len)
-            cues_in = [c for c in transcript if c.end > cursor and c.start < win_end]
+            cues_in = [c for c in transcript if c.end > cursor and c.start < win_end and c.text.strip()]
             if not cues_in:
                 cursor += step
                 continue
 
-            s = max(0.0, cues_in[0].start)
+            s = max(min_intro_skip if duration >= 65 else 0.0, cues_in[0].start)
             e = min(duration, cues_in[-1].end)
             if e - s < 7.0:
                 e = min(duration, s + window_len)
@@ -964,6 +966,9 @@ def _score_local_candidates(
             lower = text.lower()
             words = re.findall(r"[\wа-яА-ЯёЁіїєґІЇЄҐ']+", lower)
             word_count = len(words)
+            if word_count < 4:
+                cursor += step
+                continue
             wps = word_count / max(1.0, e - s)
 
             pace_score = min(25.0, wps * 8.5)
@@ -971,6 +976,10 @@ def _score_local_candidates(
             punct_hits = text.count("?") * 2 + text.count("!") * 1.5
             num_hits = min(3, len(re.findall(r"\b\d+[.,]?\d*%?\b", text)))
             content_score = min(35.0, hook_hits * 5.0 + punct_hits * 3.0 + num_hits * 3.5)
+
+            # Bonus when the opening 4s of this candidate starts strongly
+            open_text = " ".join(c.text for c in cues_in if c.start < s + 4.5).lower()
+            open_bonus = 6.0 if any(w in open_text for w in HOOK_WORDS) or "?" in open_text or "!" in open_text else 0.0
 
             hm = _heatmap_score(heatmap, s, e)
             hm_score = hm * 45.0
@@ -986,11 +995,14 @@ def _score_local_candidates(
             penalty = 0.0
             for phrase in PENALTY_PHRASES:
                 if phrase in lower:
-                    penalty += 25.0
-            if duration > 180 and s > duration * 0.92:
-                penalty += 15.0
+                    penalty += 28.0
+            for intro_p in BORING_INTRO_PHRASES:
+                if intro_p in open_text:
+                    penalty += 22.0
+            if duration > 140 and s > duration * 0.90:
+                penalty += 18.0
 
-            total_score = pace_score + content_score + hm_score + ch_bonus - penalty
+            total_score = pace_score + content_score + open_bonus + hm_score + ch_bonus - penalty
 
             reasons: list[str] = []
             if hm >= 0.55:
@@ -1018,11 +1030,16 @@ def _score_local_candidates(
             cursor += step
 
     elif heatmap:
+        min_hm_start = min(10.0, duration * 0.06) if duration >= 90 else (5.0 if duration >= 50 else 0.0)
         sorted_hm = sorted(heatmap, key=lambda p: p.value, reverse=True)
         for idx, pt in enumerate(sorted_hm):
             center = (pt.start_time + pt.end_time) / 2.0
-            s = max(0.0, center - window_len * 0.45)
-            e = min(duration, s + window_len)
+            if duration >= 60 and center < min_hm_start:
+                continue
+            s = max(min_hm_start, center - window_len * 0.45)
+            e = min(duration - (4.0 if duration > 90 else 0.0), s + window_len)
+            if e - s < 8.0:
+                continue
             candidates.append(
                 {
                     "start": round(s, 2),
@@ -1175,11 +1192,7 @@ def analyze_locally(
 
         pack_score = int(round(sum(c.score for c in picked) / len(picked)))
         pack_dur = sum(c.end - c.start for c in picked)
-        if effective_packs == 1:
-            p_title = video.title[:60]
-        else:
-            lead = picked[0].title if picked and picked[0].title else f"Шорт #{pack_idx + 1}"
-            p_title = f"{lead[:50]}" if len(lead) >= 12 else f"{video.title[:46]} — Ч.{pack_idx + 1}"
+        p_title = _build_hook_short_title(picked, transcript, video, pack_idx)
 
         desc, tags, pin = _build_local_publishing_pack(p_title, video, picked, niche_preset=niche_preset)
         vm = compute_local_viral_metrics(
@@ -1227,6 +1240,53 @@ def analyze_locally(
         )
 
     return primary.short_title, overall_summary, primary.clips, packs
+
+
+def _build_hook_short_title(
+    picked: list[ClipSegment],
+    transcript: list[TranscriptCue],
+    video: VideoMeta,
+    pack_idx: int,
+) -> str:
+    """Create a punchy, unique Shorts headline from the clip's best spoken hook instead of repeating 'Title — Ч.1'."""
+    generic_prefixes = ("момент #", "пик интереса", "фрагмент #", "завязка", "основная мысль", "кульминация")
+    for clip in picked:
+        t = (clip.title or "").strip()
+        if len(t) >= 12 and not any(t.lower().startswith(g) for g in generic_prefixes):
+            return t[:56]
+
+    # Try extracting the punchiest spoken sentence inside the picked clips
+    best_line = ""
+    best_rank = -1
+    for clip in picked:
+        raw = _text_in_range(transcript, clip.start, clip.end)
+        for sent in re.split(r"[.!?\n]+", raw):
+            s = re.sub(r"\s+", " ", sent).strip()
+            words = s.split()
+            if len(words) < 3:
+                continue
+            low = s.lower()
+            if any(p in low for p in BORING_INTRO_PHRASES) or any(p in low for p in PENALTY_PHRASES):
+                continue
+            rank = sum(2 for w in re.findall(r"[\wа-яА-ЯёЁ]+", low) if w in HOOK_WORDS or w in EMOTION_WORDS)
+            if "?" in sent or "!" in sent:
+                rank += 2
+            if re.search(r"\d", s):
+                rank += 1
+            if 4 <= len(words) <= 9:
+                rank += 2
+            if rank > best_rank:
+                best_rank = rank
+                best_line = " ".join(words[:7])
+
+    if best_line and len(best_line) >= 10:
+        clean = best_line[:52].rstrip(" ,;:-")
+        return clean[0].upper() + clean[1:]
+
+    hooks = ["Самый неожиданный момент", "Главный поворот ролика", "Лучший хайлайт выпуска", "Момент, который все пересматривают", "Кульминация истории"]
+    base = re.sub(r"\s+", " ", video.title or "").strip()[:34].rstrip(" .-—|")
+    tag = hooks[pack_idx % len(hooks)]
+    return f"{tag}: {base}" if base else tag
 
 
 def _make_title_from_text(text: str, idx: int) -> str:

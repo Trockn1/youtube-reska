@@ -251,6 +251,22 @@ def _estimate_word_timings(text: str, start: float, end: float) -> list[tuple[fl
     return out
 
 
+_CAPTION_NOISE_RE = re.compile(
+    r"(\[(?:music|музыка|applause|аплодисменты|laughter|смех|cheering|noise|шум|silence|тишина|sound|звук|foreign|__|_+|\s*)\]"
+    r"|\((?:music|музыка|applause|аплодисменты|laughter|смех)\)"
+    r"|[♪♫♬]+)",
+    flags=re.IGNORECASE,
+)
+
+
+def _strip_caption_noise(text: str) -> str:
+    cleaned = _CAPTION_NOISE_RE.sub(" ", text or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if cleaned and not re.search(r"[\wа-яА-ЯёЁіїєґІЇЄҐ0-9]", cleaned):
+        return ""
+    return cleaned
+
+
 def _extract_cue_timed_words(
     cue: TranscriptCue,
     c_start: float,
@@ -258,22 +274,28 @@ def _extract_cue_timed_words(
     offset: float,
     speed: float,
 ) -> list[tuple[float, float, str]]:
+    clean_cue_text = _strip_caption_noise(cue.text)
+    if not clean_cue_text:
+        return []
     if cue.words:
-        joined = " ".join(w.word.strip() for w in cue.words if w.word.strip())
-        if joined.lower() == cue.text.strip().lower():
+        cleaned_words = []
+        for w in cue.words:
+            cw = _strip_caption_noise(w.word)
+            if cw:
+                cleaned_words.append((w.start, w.end, cw))
+        joined = " ".join(cw for _, _, cw in cleaned_words)
+        if joined.lower() == clean_cue_text.lower():
             timed: list[tuple[float, float, str]] = []
-            for w in cue.words:
-                if not w.word.strip():
+            for w_start, w_end, cw in cleaned_words:
+                if w_end <= c_start or w_start >= c_end:
                     continue
-                if w.end <= c_start or w.start >= c_end:
-                    continue
-                ws = max(w.start, c_start)
-                we = min(w.end, c_end)
+                ws = max(w_start, c_start)
+                we = min(w_end, c_end)
                 if we <= ws + 0.02:
                     continue
                 out_s = (offset + (ws - c_start)) / speed
                 out_e = (offset + (we - c_start)) / speed
-                timed.append((out_s, max(out_e, out_s + 0.06), w.word.strip()))
+                timed.append((out_s, max(out_e, out_s + 0.06), cw))
             if timed:
                 return timed
 
@@ -283,7 +305,7 @@ def _extract_cue_timed_words(
         return []
     new_start = (offset + (ov_start - c_start)) / speed
     new_end = (offset + (ov_end - c_start)) / speed
-    return _estimate_word_timings(cue.text, new_start, new_end)
+    return _estimate_word_timings(clean_cue_text, new_start, new_end)
 
 
 _POWER_WORD_STEMS = (

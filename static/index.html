@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ClipPulse — YouTube → Видео до 1 минуты</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <title>ClipPulse — Автопилот Shorts из YouTube и видео</title>
+  <link rel="stylesheet" href="/styles.css?v=2.4" />
 </head>
 <body>
   <div class="bg-glow bg-glow-1"></div>
@@ -19,7 +19,7 @@
             </svg>
           </div>
           <div>
-            <div class="brand-name">ClipPulse <span class="ver-tag">2.2</span></div>
+            <div class="brand-name">ClipPulse <span class="ver-tag">2.4</span></div>
             <div class="brand-sub">YouTube & локальные видео → студия Shorts</div>
           </div>
         </div>
@@ -45,9 +45,9 @@
     <!-- Hero / URL Input -->
     <section class="hero-card">
       <div class="hero-head">
-        <h1>Превратите любое YouTube-видео в <span class="gradient-text">ролики до 1 минуты</span></h1>
+        <h1>Вставьте видео — получите <span class="gradient-text">готовые Shorts к публикации</span></h1>
         <p class="hero-desc">
-          Вставьте ссылку — студия проанализирует субтитры (или распознает речь через Whisper), пики интереса и соберёт 1 или сразу пакет готовых MP4 для Shorts/Reels.
+          Автопилот сам вырежет лучшие моменты (без интро и [MUSIC]), подберёт кадрирование, неоновую физику, субтитры, хук и звук — вам останется только выбрать лучшие и скачать.
         </p>
       </div>
 
@@ -102,29 +102,45 @@
           </div>
         </div>
 
+        <!-- Autopilot Style Picker (visible in Autopilot mode) -->
+        <div id="autopilotStyleBar" class="autopilot-style-grid">
+          <button type="button" class="auto-style-card active" data-autostyle="auto">
+            <strong>✨ Умный автопилот</strong>
+            <small>Сам решает: спикер → Face AI, мульт/игра → полный кадр + физика</small>
+          </button>
+          <button type="button" class="auto-style-card" data-autostyle="physics">
+            <strong>🎮 Всегда с физикой снизу</strong>
+            <small>Каждый готовый шортс получает свою неоновую физическую игру + ноты</small>
+          </button>
+          <button type="button" class="auto-style-card" data-autostyle="clean">
+            <strong>🎙 Чистый стиль</strong>
+            <small>Без физики: полный кадр или Face AI, Hormozi-субтитры, хук и SFX</small>
+          </button>
+        </div>
+
         <div class="analyze-controls">
+          <label class="inline-select">
+            <span>Вариантов</span>
+            <select id="shortsCount">
+              <option value="1">1 ролик</option>
+              <option value="2">2 ролика</option>
+              <option value="3" selected>3 ролика</option>
+              <option value="4">4 ролика</option>
+              <option value="5">5 роликов</option>
+            </select>
+          </label>
+
           <label class="inline-select">
             <span>Длительность</span>
             <select id="targetDuration">
               <option value="30">до 30 сек</option>
-              <option value="45">до 45 сек</option>
-              <option value="55" selected>до 55 сек</option>
+              <option value="45" selected>до 45 сек</option>
+              <option value="55">до 55 сек</option>
               <option value="60">до 60 сек</option>
             </select>
           </label>
 
-          <label class="inline-select">
-            <span>Шортсов</span>
-            <select id="shortsCount">
-              <option value="1">1 ролик</option>
-              <option value="2">2 шортса</option>
-              <option value="3" selected>3 шортса</option>
-              <option value="4">4 шортса</option>
-              <option value="5">5 шортсов</option>
-            </select>
-          </label>
-
-          <label class="inline-select">
+          <label class="inline-select manual-only-ctrl hidden">
             <span>Ниша</span>
             <select id="nichePreset">
               <option value="general" selected>Универсальный</option>
@@ -137,7 +153,7 @@
             </select>
           </label>
 
-          <label class="inline-select">
+          <label class="inline-select manual-only-ctrl hidden">
             <span>Анализ</span>
             <select id="analysisMode">
               <option value="auto" selected>Гибридный (Авто)</option>
@@ -146,23 +162,32 @@
             </select>
           </label>
 
-          <button id="analyzeBtn" type="submit" class="btn btn-primary">
-            <span class="btn-label">🚀 Найти, оценить и нарезать MP4</span>
+          <button id="analyzeBtn" type="submit" class="btn btn-primary btn-auto-go">
+            <span class="btn-label">✨ Сделать готовые Shorts</span>
             <span class="spinner hidden" id="analyzeSpinner"></span>
           </button>
         </div>
 
         <div class="auto-cut-bar">
           <label class="uniq-check auto-cut-check">
-            <input type="checkbox" id="autoRenderToggle" checked />
-            <span><strong>Автоматически вырезать и собрать готовые MP4</strong> — сразу после анализа и оценки (0–100)</span>
+            <input type="checkbox" id="autopilotModeToggle" checked />
+            <span><strong>Полный автопилот</strong> — без ручных настроек, сразу готовые ролики на выбор</span>
           </label>
-          <label class="inline-select inline-select-sm hero-profile-select">
-            <span>📁 Профиль</span>
-            <select id="heroProfileSelect">
-              <option value="">Свои настройки</option>
-            </select>
-          </label>
+          <div class="auto-bar-right">
+            <label class="uniq-check manual-only-ctrl hidden">
+              <input type="checkbox" id="autoRenderToggle" checked />
+              <span>Автонарезка</span>
+            </label>
+            <label class="inline-select inline-select-sm hero-profile-select manual-only-ctrl hidden">
+              <span>📁 Профиль</span>
+              <select id="heroProfileSelect">
+                <option value="">Свои настройки</option>
+              </select>
+            </label>
+            <button id="toggleManualStudioBtn" type="button" class="btn btn-sm btn-ghost">
+              🛠 Ручной редактор
+            </button>
+          </div>
         </div>
 
         <div id="customPromptRow" class="custom-prompt-row hidden">
@@ -172,6 +197,36 @@
 
       <div id="analyzeError" class="alert alert-error hidden" role="alert"></div>
       <div id="analyzeNotice" class="alert alert-info hidden"></div>
+    </section>
+
+    <!-- Autopilot 9:16 Ready-to-Publish Showcase Gallery -->
+    <section id="autopilotGallery" class="card autopilot-gallery hidden">
+      <div class="autopilot-gal-head">
+        <div>
+          <div class="autopilot-title-row">
+            <h2>🎬 Готовые ролики к публикации</h2>
+            <span id="autopilotSceneBadge" class="badge badge-accent hidden"></span>
+          </div>
+          <p id="autopilotSubtitle" class="panel-sub">Выберите понравившиеся ролики и скачайте их одним кликом</p>
+        </div>
+        <div class="autopilot-gal-actions">
+          <button id="downloadAutoZipBtn" type="button" class="btn btn-sm btn-success hidden">📦 Скачать выбранные (0) ZIP</button>
+          <button id="openAutoStudioBtn" type="button" class="btn btn-sm btn-secondary hidden">🛠 Открыть в ручной студии</button>
+        </div>
+      </div>
+
+      <div id="autopilotProgressBox" class="progress-box hidden">
+        <div class="progress-top">
+          <span id="autopilotStageText">Запуск автопилота...</span>
+          <strong id="autopilotPercentText">5%</strong>
+        </div>
+        <div class="progress-track">
+          <div id="autopilotProgressFill" class="progress-fill" style="width: 5%"></div>
+        </div>
+      </div>
+
+      <div id="autopilotError" class="alert alert-error hidden"></div>
+      <div id="autopilotGrid" class="autopilot-grid"></div>
     </section>
 
     <!-- Batch URL Queue Pipeline Dashboard -->
@@ -993,6 +1048,6 @@
     </div>
   </div>
 
-  <script src="/app.js"></script>
+  <script src="/app.js?v=2.4"></script>
 </body>
 </html>

@@ -500,3 +500,58 @@ class BatchQueueJob(BaseModel):
     rendered_count: int = 0
     items: list[QueueVideoItem] = Field(default_factory=list)
     created_at: str = ""
+
+
+AutopilotStyle = Literal["auto", "physics", "clean"]
+
+
+class AutopilotRequest(BaseModel):
+    url: str
+    style: AutopilotStyle = "auto"
+    shorts_count: int = Field(default=3, ge=1, le=5)
+    target_duration: int = Field(default=45, ge=20, le=60)
+    niche_preset: str = "general"
+    mode: Literal["auto", "ai", "local"] = "auto"
+    gemini_api_key: Optional[str] = None
+    gemini_model: str = DEFAULT_GEMINI_MODEL
+    cookies_browser: Optional[str] = None
+    proxy_url: Optional[str] = None
+    music_file: Optional[str] = None
+    watermark_file: Optional[str] = None
+
+
+class AutopilotItem(BaseModel):
+    pack_id: str
+    job_id: Optional[str] = None
+    short_title: str
+    summary: str = ""
+    style_badge: str = ""
+    satisfying_mode: Optional[str] = None
+    crop_mode: str = "smart"
+    status: Literal["queued", "downloading", "rendering", "done", "error"] = "queued"
+    progress: int = 0
+    stage: str = "В очереди..."
+    output_url: Optional[str] = None
+    cover_url: Optional[str] = None
+    srt_url: Optional[str] = None
+    download_filename: Optional[str] = None
+    duration: Optional[float] = None
+    description: str = ""
+    hashtags: list[str] = Field(default_factory=list)
+    pinned_comment: str = ""
+    viral_metrics: Optional[ViralMetrics] = None
+    error: Optional[str] = None
+
+
+class AutopilotRun(BaseModel):
+    run_id: str
+    status: Literal["queued", "analyzing", "rendering", "done", "error"]
+    progress: int = 0
+    stage: str = "Запуск автопилота..."
+    style: AutopilotStyle = "auto"
+    detected_scene: str = ""
+    video: Optional[VideoMeta] = None
+    analysis: Optional[AnalyzeResponse] = None
+    items: list[AutopilotItem] = Field(default_factory=list)
+    error: Optional[str] = None
+    created_at: str = ""

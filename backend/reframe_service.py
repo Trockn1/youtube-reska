@@ -177,6 +177,86 @@ def detect_best_face_score_in_frame(frame_bgr) -> float:
         return 0.0
 
 
+def detect_scene_framing_profile(
+    media_path: Path,
+    start: float = 0.0,
+    end: float = 12.0,
+    samples: int = 6,
+) -> dict:
+    """
+    Quickly classify a video clip for Autopilot framing:
+    - 'split': 2 human speakers side-by-side (podcast/interview)
+    - 'smart': 1 human speaker face (talking head / vlog)
+    - 'wide': cartoon, animation, gameplay, movie, or screen recording without human faces
+    """
+    fallback = {"profile": "wide", "face_ratio": 0.0, "dual_ratio": 0.0, "is_widescreen": True}
+    try:
+        import cv2
+    except Exception:
+        return fallback
+
+    model_path = _resolve_yunet_path()
+    cap = cv2.VideoCapture(str(media_path))
+    if not cap.isOpened():
+        return fallback
+
+    try:
+        src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1920)
+        src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 1080)
+        is_wide = (src_w / max(1.0, src_h)) >= 1.25
+        if model_path is None or not hasattr(cv2, "FaceDetectorYN"):
+            return {"profile": "wide" if is_wide else "smart", "face_ratio": 0.0, "dual_ratio": 0.0, "is_widescreen": is_wide}
+
+        proc_w = min(420, max(160, src_w))
+        proc_h = max(90, int(round(src_h * (proc_w / max(1, src_w)))))
+        det = cv2.FaceDetectorYN.create(str(model_path), "", (proc_w, proc_h), score_threshold=0.58, nms_threshold=0.3, top_k=6)
+
+        dur = max(1.0, float(end) - float(start))
+        n = max(3, min(10, samples))
+        checked = 0
+        with_face = 0
+        with_dual = 0
+
+        for i in range(n):
+            t = max(0.0, float(start) + dur * ((i + 0.5) / n))
+            cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            checked += 1
+            faces = _detect_faces_yunet(det, frame, proc_w, proc_h)
+            # Filter out tiny background faces
+            good_faces = [f for f in faces if (f[2] * f[3]) >= 0.008 and f[4] >= 0.58]
+            if good_faces:
+                with_face += 1
+                left_ok = any(f[0] < 0.47 for f in good_faces)
+                right_ok = any(f[0] > 0.53 for f in good_faces)
+                if len(good_faces) >= 2 and left_ok and right_ok:
+                    with_dual += 1
+
+        if checked == 0:
+            return {"profile": "wide" if is_wide else "smart", "face_ratio": 0.0, "dual_ratio": 0.0, "is_widescreen": is_wide}
+
+        face_ratio = with_face / checked
+        dual_ratio = with_dual / checked
+        if dual_ratio >= 0.45 and is_wide:
+            prof = "split"
+        elif face_ratio >= 0.35:
+            prof = "smart"
+        else:
+            prof = "wide"
+        return {
+            "profile": prof,
+            "face_ratio": round(face_ratio, 2),
+            "dual_ratio": round(dual_ratio, 2),
+            "is_widescreen": is_wide,
+        }
+    except Exception:
+        return fallback
+    finally:
+        cap.release()
+
+
 def analyze_clips_face_tracks(
     clip_sources: list[tuple[Path, float, float]],
     sample_fps: float = 2.4,

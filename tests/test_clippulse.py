@@ -1148,7 +1148,7 @@ def test_channel_profiles_and_batch_url_queue_filtering(tmp_path: Path, monkeypa
     def _fake_bundle(url, **kwargs):
         return {"video": fake_video, "transcript": [], "heatmap": [], "chapters": []}
 
-    def _fake_analyze(**kwargs):
+    async def _fake_analyze(**kwargs):
         p_high = ShortPack(
             pack_id="pk_high",
             short_title="Топовый момент",
@@ -1165,14 +1165,7 @@ def test_channel_profiles_and_batch_url_queue_filtering(tmp_path: Path, monkeypa
             clips=[ClipSegment(id="c2", start=50, end=70, title="Слабый", reason="Ровный", score=58)],
             viral_metrics=ViralMetrics(overall_score=58, viral_probability=45, grade="C", verdict="Средний"),
         )
-        return AnalyzeResponse(
-            video=fake_video,
-            analysis_mode_used="local",
-            short_title="Топовый момент",
-            overall_summary="",
-            clips=p_high.clips,
-            shorts=[p_high, p_low],
-        )
+        return "local", None, "Топовый момент", "", p_high.clips, [p_high, p_low]
 
     def _fake_enqueue(req, batch_id=None, pack_id=None):
         jid = f"qjob_{pack_id}"
@@ -1225,3 +1218,104 @@ def test_channel_profiles_and_batch_url_queue_filtering(tmp_path: Path, monkeypa
     assert len(packs) == 2
     assert packs[0]["accepted"] is True and packs[0]["status"] == "done"
     assert packs[1]["accepted"] is False and packs[1]["status"] == "skipped"
+
+
+def test_noise_caption_stripping_intro_skip_and_hook_titles(tmp_path: Path):
+    from backend.youtube_service import _clean_text
+    from backend.analyzer import analyze_locally
+
+    assert _clean_text("[Music]") == ""
+    assert _clean_text("♪ [Музыка] [Applause] ♪") == ""
+    assert _clean_text("[Music] Главный секрет успеха (смех)") == "Главный секрет успеха"
+
+    # Verify ASS renderer strips [MUSIC] even if present in raw transcript
+    ass_path = tmp_path / "no_music.ass"
+    res = generate_ass_overlay(
+        clips=[RenderClipInput(start=0.0, end=4.0)],
+        transcript=[
+            TranscriptCue(start=0.0, end=1.2, text="[Music]"),
+            TranscriptCue(start=1.3, end=3.5, text="[Музыка] Это работает на 100%!"),
+        ],
+        aspect_ratio="9:16",
+        ass_path=ass_path,
+        subtitle_style="hormozi",
+    )
+    assert res is not None and res.exists()
+    ass_txt = res.read_text(encoding="utf-8")
+    assert "[MUSIC]" not in ass_txt.upper()
+    assert "МУЗЫКА" not in ass_txt.upper()
+    assert "РАБОТАЕТ" in ass_txt.upper()
+
+    # Verify local analyzer skips channel intro [0..8s] and produces non-generic hook titles
+    video = VideoMeta(
+        video_id="introskip12",
+        url="https://www.youtube.com/watch?v=introskip12",
+        title="AMONG US МУЛЬТИК. АНИМАЦИЯ.",
+        channel="Cartoons",
+        duration=160.0,
+        thumbnail="",
+    )
+    tx = [
+        TranscriptCue(start=0.0, end=4.0, text="Всем привет ребята подписывайтесь на канал"),
+        TranscriptCue(start=22.0, end=38.0, text="Почему предатель всегда прячется в вентиляции? Главный секрет победы!"),
+        TranscriptCue(start=78.0, end=95.0, text="Оказывается 90% игроков совершают эту критическую ошибку в финале!"),
+    ]
+    _, _, clips, packs = analyze_locally(video=video, transcript=tx, heatmap=[], chapters=[], target_duration=45, shorts_count=2)
+    assert len(packs) >= 1
+    for pk in packs:
+        assert pk.clips[0].start >= 6.0  # skipped channel intro!
+        assert "— Ч." not in pk.short_title  # generated punchy hook title!
+
+
+def test_autopilot_smart_packaging_and_upload_e2e(tmp_path: Path, monkeypatch):
+    import time as _time
+    import backend.main as main_mod
+    from backend.reframe_service import detect_scene_framing_profile
+
+    monkeypatch.setattr(main_mod, "OUTPUT_DIR", tmp_path / "out")
+    monkeypatch.setattr(main_mod, "UPLOADS_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(main_mod, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(main_mod, "is_whisper_available", lambda: False)
+    for d in (main_mod.OUTPUT_DIR, main_mod.UPLOADS_DIR, main_mod.CACHE_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+    src = _create_synthetic_video(tmp_path / "cartoon_wide.mp4", duration=4.0)
+    prof = detect_scene_framing_profile(src, 0.0, 4.0)
+    assert prof["profile"] == "wide"
+
+    # Verify Autopilot assigns distinct physics modes & wide-preserving blur framing for cartoons
+    p0 = main_mod._choose_autopilot_packaging("auto", "wide", idx=0, has_transcript=True, run_seed=0)
+    p1 = main_mod._choose_autopilot_packaging("auto", "wide", idx=1, has_transcript=True, run_seed=0)
+    p2 = main_mod._choose_autopilot_packaging("auto", "wide", idx=2, has_transcript=True, run_seed=0)
+    assert p0["crop_mode"] == "blur"
+    assert len({p0["satisfying_mode"], p1["satisfying_mode"], p2["satisfying_mode"]}) == 3
+    assert p0["uniqualization"].top_hook_banner is True
+    assert p0["uniqualization"].sfx_transitions is True
+
+    # Full E2E POST /api/autopilot/upload -> renders ready vertical 9:16 MP4 automatically!
+    client = TestClient(app)
+    with src.open("rb") as fh:
+        r = client.post(
+            "/api/autopilot/upload",
+            files={"file": ("cartoon_wide.mp4", fh, "video/mp4")},
+            data={"style": "auto", "shorts_count": "1", "target_duration": "30"},
+        )
+    assert r.status_code == 200
+    run_id = r.json()["run_id"]
+
+    final_run = None
+    for _ in range(120):
+        rr = client.get(f"/api/autopilot/{run_id}").json()
+        if rr["status"] in ("done", "error"):
+            final_run = rr
+            break
+        _time.sleep(0.25)
+
+    assert final_run is not None
+    assert final_run["status"] == "done", f"Autopilot failed: {final_run.get('error')}"
+    assert len(final_run["items"]) == 1
+    it = final_run["items"][0]
+    assert it["status"] == "done"
+    assert it["output_url"]
+    assert it["satisfying_mode"] is not None
+    assert (main_mod.OUTPUT_DIR / f"{it['job_id']}.mp4").exists()

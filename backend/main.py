@@ -29,6 +29,9 @@ from .models import (
     SUPPORTED_SUBTITLE_FONTS,
     AnalyzeRequest,
     AnalyzeResponse,
+    AutopilotItem,
+    AutopilotRequest,
+    AutopilotRun,
     BatchQueueJob,
     BatchQueueRequest,
     BatchRenderRequest,
@@ -48,17 +51,18 @@ from .models import (
     ScoreRequest,
     TranscribeJob,
     TranscribeRequest,
+    UniqualizationOptions,
     VideoMeta,
     ViralMetrics,
 )
-from .reframe_service import is_face_tracking_available
+from .reframe_service import detect_scene_framing_profile, is_face_tracking_available
 from .renderer import (
     detect_best_video_encoder,
     generate_cover_image,
     generate_srt_text,
     render_short_video,
 )
-from .satisfying_bg import SATISFYING_MODES
+from .satisfying_bg import ALL_SATISFYING_MODE_IDS, SATISFYING_MODES
 from .whisper_service import is_whisper_available, transcribe_media
 from .youtube_service import (
     clear_cache,
@@ -105,6 +109,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def _no_cache_ui_assets(request, call_next):
+    response = await call_next(request)
+    path = request.url.path or ""
+    if path in ("/", "/index.html") or path.endswith((".js", ".css")):
+        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+    return response
+
 JOBS: dict[str, RenderJob] = {}
 JOBS_LOCK = threading.Lock()
 RENDER_SEMAPHORE = threading.Semaphore(2)
@@ -114,6 +128,8 @@ TRANSCRIBE_LOCK = threading.Lock()
 
 QUEUE_JOBS: dict[str, BatchQueueJob] = {}
 QUEUE_LOCK = threading.Lock()
+AUTOPILOT_RUNS: dict[str, AutopilotRun] = {}
+AUTOPILOT_LOCK = threading.Lock()
 PROFILES_LOCK = threading.Lock()
 
 BUILTIN_PROFILES: list[ChannelProfile] = [
@@ -1383,21 +1399,22 @@ def _run_batch_queue(queue_id: str, req: BatchQueueRequest) -> None:
                 item.title = bundle["video"].title
                 item.stage = "Оценка виральности (0–100)..."
 
-            analysis = analyze_video(
-                video=bundle["video"],
-                transcript=bundle["transcript"],
-                heatmap=bundle["heatmap"],
-                chapters=bundle["chapters"],
-                target_duration=req.target_duration,
-                mode=req.mode,
-                shorts_count=req.shorts_count,
-                niche_preset=req.niche_preset,
-                custom_prompt=req.custom_prompt,
-                gemini_api_key=req.gemini_api_key,
-                gemini_model=req.gemini_model,
+            _, _, _, _, _, packs = asyncio.run(
+                analyze_video(
+                    video=bundle["video"],
+                    transcript=bundle["transcript"],
+                    heatmap=bundle["heatmap"],
+                    chapters=bundle["chapters"],
+                    target_duration=req.target_duration,
+                    mode=req.mode,
+                    shorts_count=req.shorts_count,
+                    niche_preset=req.niche_preset,
+                    custom_prompt=req.custom_prompt,
+                    gemini_api_key=req.gemini_api_key,
+                    gemini_model=req.gemini_model,
+                )
             )
-
-            packs = analysis.shorts or []
+            packs = packs or []
             accepted_job_ids: list[str] = []
             pack_results: list[QueuePackResult] = []
 
@@ -1548,6 +1565,473 @@ def api_get_batch_queue(queue_id: str) -> BatchQueueJob:
             raise HTTPException(status_code=404, detail="Очередь не найдена.")
         _sync_queue_pack_statuses(qjob)
         return qjob.model_copy(deep=True)
+
+
+# ===== Full Autopilot (1-Click Ready-to-Publish Shorts Factory) =====
+_AUTOPILOT_PHYSICS_ORDER = ["rings", "battle", "multiply", "race", "plinko", "spikes", "grow", "gap", "traps"]
+_AUTOPILOT_ACCENTS = ["#FFE500", "#39FF14", "#00E5FF", "#FF8C00", "#FF3B5C"]
+
+
+def _choose_autopilot_packaging(
+    style: str,
+    scene_profile: str,
+    idx: int,
+    has_transcript: bool,
+    run_seed: int,
+) -> dict:
+    """
+    Automatically pick the best framing, physics animation, subtitle style, and retention polish
+    per Short so every generated Short is genuinely publish-ready and visually distinct.
+    """
+    sat_idx = (run_seed + idx) % len(_AUTOPILOT_PHYSICS_ORDER)
+    sat_mode = _AUTOPILOT_PHYSICS_ORDER[sat_idx]
+    sat_short = SATISFYING_MODES[sat_mode]["short"]
+    accent = _AUTOPILOT_ACCENTS[idx % len(_AUTOPILOT_ACCENTS)]
+
+    use_physics = False
+    sat_split = "50_50"
+    crop_mode = "smart"
+    sub_style = "hormozi"
+    sub_font = "Impact"
+    sub_pos = "bottom"
+    remove_silence = False
+    badge_parts: list[str] = []
+
+    if scene_profile == "wide":
+        # Cartoons, anime, gameplay, movies: preserve 100% of the wide scene (never chop characters!)
+        if style in ("auto", "physics"):
+            use_physics = True
+            crop_mode = "blur"
+            sat_split = "50_50"
+            sub_pos = "center"
+            badge_parts.append(f"🎮 {sat_short}")
+            badge_parts.append("Широкий кадр")
+        else:
+            crop_mode = "blur"
+            sub_pos = "bottom"
+            badge_parts.append("Широкий кадр + Blur")
+    elif scene_profile == "split":
+        # 2-speaker podcast/interview
+        if style == "physics":
+            use_physics = True
+            crop_mode = "smart"
+            sat_split = "50_50"
+            sub_pos = "center"
+            remove_silence = has_transcript
+            badge_parts.append(f"🎮 {sat_short}")
+            badge_parts.append("Face AI")
+        else:
+            crop_mode = "split"
+            sub_style = "karaoke"
+            sub_font = "Bahnschrift"
+            sub_pos = "center"
+            remove_silence = has_transcript
+            badge_parts.append("👥 2 спикера")
+    else:
+        # 1 human speaker (talking head / vlog / expert)
+        remove_silence = has_transcript
+        if style == "physics" or (style == "auto" and idx % 2 == 1):
+            use_physics = True
+            crop_mode = "smart"
+            sat_split = "58_42"
+            sub_pos = "center"
+            badge_parts.append("🎯 Face AI")
+            badge_parts.append(f"🎮 {sat_short}")
+        else:
+            crop_mode = "smart"
+            sub_style = "hormozi" if idx % 2 == 0 else "karaoke"
+            sub_font = "Impact" if sub_style == "hormozi" else "Bahnschrift"
+            sub_pos = "bottom"
+            badge_parts.append("🎯 Face AI")
+
+    if has_transcript:
+        badge_parts.append("Hormozi" if sub_style == "hormozi" else "Караоке")
+    badge_parts.append("SFX + Хук")
+
+    uniq = UniqualizationOptions(
+        enabled=True,
+        preset="custom",
+        mirror_flip=False,
+        zoom_crop=(crop_mode != "blur"),
+        ken_burns=False,
+        color_grade=True,
+        speed=1.04,
+        audio_pitch=False,
+        progress_bar=True,
+        top_hook_banner=True,
+        hook_banner_duration=3.0,
+        sfx_transitions=True,
+        seamless_loop=False,
+        strip_metadata=True,
+        satisfying_bg=sat_mode if use_physics else "off",
+        satisfying_split=sat_split,
+        satisfying_audio=True,
+        satisfying_audio_db=-18.0,
+    )
+
+    return {
+        "crop_mode": crop_mode,
+        "subtitle_style": sub_style,
+        "subtitle_font": sub_font,
+        "subtitle_accent_color": accent,
+        "subtitle_position": sub_pos,
+        "subtitle_scale": "md",
+        "subtitle_animation": True,
+        "subtitle_smart_highlight": True,
+        "subtitle_auto_emoji": True,
+        "remove_silence": remove_silence,
+        "loudnorm": True,
+        "uniqualization": uniq,
+        "satisfying_mode": sat_mode if use_physics else None,
+        "style_badge": " • ".join(badge_parts),
+    }
+
+
+def _sync_autopilot_run(run: AutopilotRun) -> None:
+    if not run.items:
+        return
+    total_pct = 0
+    done_cnt = 0
+    err_cnt = 0
+    for it in run.items:
+        if it.job_id:
+            with JOBS_LOCK:
+                rj = JOBS.get(it.job_id)
+            if rj is not None:
+                it.status = rj.status
+                it.progress = rj.progress
+                it.stage = rj.stage
+                it.output_url = rj.output_url
+                it.cover_url = rj.cover_url
+                it.srt_url = rj.srt_url
+                it.download_filename = rj.download_filename
+                it.duration = rj.duration
+                it.error = rj.error
+                if rj.viral_metrics is not None:
+                    it.viral_metrics = rj.viral_metrics
+        total_pct += it.progress
+        if it.status == "done":
+            done_cnt += 1
+        elif it.status == "error":
+            err_cnt += 1
+
+    if run.status == "rendering":
+        avg = total_pct / max(1, len(run.items))
+        run.progress = min(99, max(35, int(35 + avg * 0.64)))
+        run.stage = f"Сборка готовых Shorts: {done_cnt} из {len(run.items)} готово..."
+        if done_cnt + err_cnt >= len(run.items):
+            run.items.sort(key=lambda x: (x.viral_metrics.overall_score if x.viral_metrics else 0), reverse=True)
+            run.status = "done" if done_cnt > 0 else "error"
+            run.progress = 100
+            run.stage = f"Готово! Собрано {done_cnt} роликов — выберите лучшие ниже." if done_cnt > 0 else "Не удалось собрать видео."
+
+
+def _run_autopilot_pipeline(
+    run_id: str,
+    req: AutopilotRequest,
+    local_media_path: Optional[Path] = None,
+    local_video_id: Optional[str] = None,
+    local_orig_name: Optional[str] = None,
+) -> None:
+    def _set_run(**kwargs) -> None:
+        with AUTOPILOT_LOCK:
+            r = AUTOPILOT_RUNS.get(run_id)
+            if r:
+                for k, v in kwargs.items():
+                    setattr(r, k, v)
+
+    try:
+        cookies_file = COOKIES_FILE if COOKIES_FILE.exists() else None
+        if local_media_path is not None and local_video_id is not None:
+            _set_run(status="analyzing", progress=10, stage="Чтение локального видеофайла...")
+            thumb_path = UPLOADS_DIR / f"{local_video_id}.jpg"
+            title_stem = Path(local_orig_name or local_media_path.name).stem[:120]
+            video = inspect_local_video(local_media_path, local_video_id, title_stem, thumb_path)
+            transcript = []
+            heatmap = []
+            chapters = []
+        else:
+            _set_run(status="analyzing", progress=10, stage="Загрузка видео и чистка субтитров...")
+            bundle = fetch_video_bundle(
+                req.url,
+                cookies_browser=req.cookies_browser,
+                proxy_url=req.proxy_url,
+                cookies_file=cookies_file,
+            )
+            video = bundle["video"]
+            transcript = bundle["transcript"]
+            heatmap = bundle["heatmap"]
+            chapters = bundle["chapters"]
+
+        _set_run(video=video, progress=20, stage="Поиск лучших моментов без интро и мусора...")
+
+        # Auto-Whisper on short/medium videos (<= 5 min) that have zero captions so Autopilot still gives Karaoke!
+        if not transcript and video.duration <= 300.0 and is_whisper_available():
+            try:
+                _set_run(progress=22, stage="Распознавание речи (Whisper) для субтитров...")
+                media_for_w = (
+                    local_media_path
+                    if local_media_path is not None
+                    else download_audio_cached(
+                        url=video.url,
+                        video_id=video.video_id,
+                        cache_dir=CACHE_DIR,
+                        cookies_browser=req.cookies_browser,
+                        proxy_url=req.proxy_url,
+                        cookies_file=cookies_file,
+                    )
+                )
+                lang, cues = transcribe_media(media_for_w, model_size="tiny")
+                if cues:
+                    transcript = cues
+                    video.has_transcript = True
+                    video.transcript_language = lang
+                    video.transcript_source = "whisper"
+                    video.has_word_timings = any(c.words for c in cues)
+            except Exception:
+                pass
+
+        mode_used, notice, short_title, overall_summary, clips, packs = asyncio.run(
+            analyze_video(
+                video=video,
+                transcript=transcript,
+                heatmap=heatmap,
+                chapters=chapters,
+                target_duration=req.target_duration,
+                mode=req.mode,
+                shorts_count=req.shorts_count,
+                niche_preset=req.niche_preset,
+                gemini_api_key=req.gemini_api_key,
+                gemini_model=req.gemini_model,
+            )
+        )
+
+        if not packs:
+            raise RuntimeError("Не удалось найти подходящие фрагменты в этом видео.")
+
+        analysis_resp = AnalyzeResponse(
+            video=video,
+            analysis_mode_used=mode_used,
+            notice=notice,
+            short_title=short_title,
+            overall_summary=overall_summary,
+            clips=clips,
+            shorts=packs,
+            heatmap=heatmap,
+            chapters=chapters,
+            transcript=transcript,
+            whisper_available=is_whisper_available(),
+        )
+        _set_run(analysis=analysis_resp, progress=30, stage="Определение типа кадра (лица / анимация / подкаст)...")
+
+        # Classify the actual scene framing profile on a sample clip (reusing cache so zero duplicate downloads!)
+        scene_profile = "wide"
+        try:
+            first_clip = packs[0].clips[0]
+            if local_media_path is not None:
+                probe = detect_scene_framing_profile(local_media_path, first_clip.start, min(first_clip.end, first_clip.start + 12.0))
+                scene_profile = probe["profile"]
+            else:
+                sample_sources = download_clips_media(
+                    url=video.url,
+                    video_id=video.video_id,
+                    clips=[RenderClipInput(start=first_clip.start, end=first_clip.end, title=first_clip.title)],
+                    cache_dir=CACHE_DIR,
+                    partial_download=True,
+                    video_duration=video.duration,
+                    cookies_browser=req.cookies_browser,
+                    proxy_url=req.proxy_url,
+                    cookies_file=cookies_file,
+                )
+                if sample_sources:
+                    sp, ss, se = sample_sources[0]
+                    probe = detect_scene_framing_profile(sp, ss, min(se, ss + 12.0))
+                    scene_profile = probe["profile"]
+        except Exception:
+            scene_profile = "wide"
+
+        scene_labels = {
+            "wide": "Анимация / Широкий кадр → сохранён полный кадр + неоновая физика" if req.style != "clean" else "Широкий кадр → полный кадр с мягким размытием",
+            "split": "2 спикера в кадре → подкаст Split-Screen",
+            "smart": "Спикер в кадре → умный трекинг лица (Face AI)",
+        }
+        run_seed = int(uuid.uuid4().hex[:6], 16)
+
+        items: list[AutopilotItem] = []
+        for idx, pk in enumerate(packs[:5]):
+            pkg = _choose_autopilot_packaging(
+                style=req.style,
+                scene_profile=scene_profile,
+                idx=idx,
+                has_transcript=bool(transcript),
+                run_seed=run_seed,
+            )
+            # Re-score with the real applied Autopilot settings (subtitles, jump-cut, framing)
+            vm = compute_local_viral_metrics(
+                video=video,
+                clips=pk.clips,
+                transcript=transcript,
+                heatmap=heatmap,
+                short_title=pk.short_title,
+                burn_subtitles=bool(transcript),
+                remove_silence=pkg["remove_silence"],
+                crop_mode=pkg["crop_mode"],
+                aspect_ratio="9:16",
+            )
+            if pk.viral_metrics and pk.viral_metrics.scored_by == "ai":
+                vm = pk.viral_metrics
+
+            r_req = RenderRequest(
+                url=video.url,
+                video_id=video.video_id,
+                video_title=video.title,
+                short_title=pk.short_title or video.title,
+                source_type=video.source_type,
+                video_duration=video.duration,
+                clips=[RenderClipInput(start=c.start, end=c.end, title=c.title) for c in pk.clips],
+                aspect_ratio="9:16",
+                crop_mode=pkg["crop_mode"],
+                burn_subtitles=bool(transcript),
+                subtitle_style=pkg["subtitle_style"],
+                subtitle_position=pkg["subtitle_position"],
+                subtitle_scale=pkg["subtitle_scale"],
+                subtitle_font=pkg["subtitle_font"],
+                subtitle_accent_color=pkg["subtitle_accent_color"],
+                subtitle_animation=pkg["subtitle_animation"],
+                subtitle_smart_highlight=pkg["subtitle_smart_highlight"],
+                subtitle_auto_emoji=pkg["subtitle_auto_emoji"],
+                remove_silence=pkg["remove_silence"],
+                audio_crossfade=True,
+                loudnorm=pkg["loudnorm"],
+                music_file=req.music_file or None,
+                watermark_file=req.watermark_file or None,
+                encoder_mode="auto",
+                partial_download=True,
+                cookies_browser=req.cookies_browser,
+                proxy_url=req.proxy_url,
+                description=pk.description,
+                hashtags=pk.hashtags,
+                pinned_comment=pk.pinned_comment,
+                viral_metrics=vm,
+                uniqualization=pkg["uniqualization"],
+                transcript=transcript,
+            )
+            rj = _enqueue_render_job(r_req, batch_id=run_id, pack_id=pk.pack_id)
+            items.append(
+                AutopilotItem(
+                    pack_id=pk.pack_id,
+                    job_id=rj.job_id,
+                    short_title=pk.short_title,
+                    summary=pk.summary,
+                    style_badge=pkg["style_badge"],
+                    satisfying_mode=pkg["satisfying_mode"],
+                    crop_mode=pkg["crop_mode"],
+                    status=rj.status,
+                    progress=rj.progress,
+                    stage=rj.stage,
+                    description=pk.description,
+                    hashtags=pk.hashtags,
+                    pinned_comment=pk.pinned_comment,
+                    viral_metrics=vm,
+                )
+            )
+
+        _set_run(
+            status="rendering",
+            progress=36,
+            detected_scene=scene_labels.get(scene_profile, ""),
+            stage=f"Собираем {len(items)} готовых вариантов Shorts...",
+            items=items,
+        )
+    except Exception as exc:
+        _set_run(status="error", progress=100, stage="Ошибка автопилота", error=str(exc))
+
+
+@app.post("/api/autopilot", response_model=AutopilotRun)
+def api_start_autopilot(req: AutopilotRequest) -> AutopilotRun:
+    run_id = f"auto_{uuid.uuid4().hex[:8]}"
+    run = AutopilotRun(
+        run_id=run_id,
+        status="queued",
+        progress=3,
+        stage="Запуск автопилота...",
+        style=req.style,
+        created_at=datetime.now(timezone.utc).isoformat(),
+    )
+    with AUTOPILOT_LOCK:
+        AUTOPILOT_RUNS[run_id] = run
+
+    t = threading.Thread(target=_run_autopilot_pipeline, args=(run_id, req), daemon=True)
+    t.start()
+    return run
+
+
+@app.post("/api/autopilot/upload", response_model=AutopilotRun)
+async def api_start_autopilot_upload(
+    file: UploadFile = File(...),
+    style: str = Form(default="auto"),
+    shorts_count: int = Form(default=3),
+    target_duration: int = Form(default=45),
+    niche_preset: str = Form(default="general"),
+    mode: str = Form(default="auto"),
+    gemini_api_key: Optional[str] = Form(default=None),
+    gemini_model: str = Form(default=DEFAULT_GEMINI_MODEL),
+    music_file: Optional[str] = Form(default=None),
+    watermark_file: Optional[str] = Form(default=None),
+) -> AutopilotRun:
+    orig_name = Path(file.filename or "local_video.mp4")
+    ext = orig_name.suffix.lower()
+    if ext not in ALLOWED_VIDEO_EXTS:
+        raise HTTPException(status_code=400, detail="Поддерживаются видеофайлы: MP4, MKV, MOV, WEBM, AVI, M4V.")
+
+    video_id = f"loc_{uuid.uuid4().hex[:10]}"
+    media_path = UPLOADS_DIR / f"{video_id}{ext}"
+    with media_path.open("wb") as out:
+        shutil.copyfileobj(file.file, out)
+
+    safe_style = style if style in ("auto", "physics", "clean") else "auto"
+    req = AutopilotRequest(
+        url=f"local://{video_id}",
+        style=safe_style,
+        shorts_count=max(1, min(5, int(shorts_count or 3))),
+        target_duration=max(20, min(60, int(target_duration or 45))),
+        niche_preset=niche_preset or "general",
+        mode=mode if mode in ("auto", "ai", "local") else "auto",
+        gemini_api_key=gemini_api_key,
+        gemini_model=gemini_model,
+        music_file=music_file,
+        watermark_file=watermark_file,
+    )
+    run_id = f"auto_{uuid.uuid4().hex[:8]}"
+    run = AutopilotRun(
+        run_id=run_id,
+        status="queued",
+        progress=3,
+        stage="Файл загружен, запуск автопилота...",
+        style=safe_style,
+        created_at=datetime.now(timezone.utc).isoformat(),
+    )
+    with AUTOPILOT_LOCK:
+        AUTOPILOT_RUNS[run_id] = run
+
+    t = threading.Thread(
+        target=_run_autopilot_pipeline,
+        args=(run_id, req, media_path, video_id, orig_name.name),
+        daemon=True,
+    )
+    t.start()
+    return run
+
+
+@app.get("/api/autopilot/{run_id}", response_model=AutopilotRun)
+def api_get_autopilot(run_id: str) -> AutopilotRun:
+    safe = _safe_id(run_id)
+    with AUTOPILOT_LOCK:
+        run = AUTOPILOT_RUNS.get(safe)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Сессия автопилота не найдена.")
+        _sync_autopilot_run(run)
+        return run.model_copy(deep=True)
 
 
 if STATIC_DIR.exists():

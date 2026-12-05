@@ -238,11 +238,23 @@ def _pick_subtitle_track(info: dict[str, Any]) -> tuple[Optional[str], Optional[
     return None, None
 
 
+_CAPTION_NOISE_RE = re.compile(
+    r"(\[(?:music|музыка|applause|аплодисменты|laughter|смех|cheering|noise|шум|silence|тишина|sound|звук|foreign|иностранная речь|__|_+|\s*)\]"
+    r"|\((?:music|музыка|applause|аплодисменты|laughter|смех|cheering|sigh|вздох)\)"
+    r"|[♪♫♬]+)",
+    flags=re.IGNORECASE,
+)
+
+
 def _clean_text(text: str) -> str:
     text = re.sub(r"<[^>]+>", "", text)
     text = html.unescape(text)
+    text = _CAPTION_NOISE_RE.sub(" ", text)
     text = text.replace("\n", " ").replace("\r", " ")
     text = re.sub(r"\s+", " ", text).strip()
+    # Drop lines that contain only punctuation/brackets/symbols
+    if text and not re.search(r"[\wа-яА-ЯёЁіїєґІЇЄҐ0-9]", text):
+        return ""
     return text
 
 

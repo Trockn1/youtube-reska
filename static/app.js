@@ -6,6 +6,7 @@
   const STORAGE_PREFS = "clippulse_studio_prefs_v1";
   const SESSION_ACTIVE_JOB = "clippulse_active_job_id";
   const SESSION_ACTIVE_BATCH = "clippulse_active_batch_ids";
+  const SESSION_ACTIVE_AUTOPILOT = "clippulse_active_autopilot_id";
   const DEFAULT_MODEL = "gemini-4-hydrogen";
   const LEGACY_PREFIXES = ["gemini-2.5", "gemini-2.0", "gemini-1.5", "gemini-1.0"];
 
@@ -73,6 +74,12 @@
     queueId: null,
     queuePollTimer: null,
     queueData: null,
+    autopilotMode: true,
+    autopilotStyle: "auto",
+    autopilotRunId: null,
+    autopilotPollTimer: null,
+    autopilotData: null,
+    autopilotSelectedIds: new Set(),
     hasEnvGeminiKey: false,
     hasCookiesFile: false,
     whisperAvailable: false,
@@ -179,6 +186,20 @@
     downloadQueueZipBtn: $("downloadQueueZipBtn"),
     closeQueueBtn: $("closeQueueBtn"),
     queueItemsList: $("queueItemsList"),
+    autopilotStyleBar: $("autopilotStyleBar"),
+    autopilotModeToggle: $("autopilotModeToggle"),
+    toggleManualStudioBtn: $("toggleManualStudioBtn"),
+    autopilotGallery: $("autopilotGallery"),
+    autopilotSceneBadge: $("autopilotSceneBadge"),
+    autopilotSubtitle: $("autopilotSubtitle"),
+    downloadAutoZipBtn: $("downloadAutoZipBtn"),
+    openAutoStudioBtn: $("openAutoStudioBtn"),
+    autopilotProgressBox: $("autopilotProgressBox"),
+    autopilotStageText: $("autopilotStageText"),
+    autopilotPercentText: $("autopilotPercentText"),
+    autopilotProgressFill: $("autopilotProgressFill"),
+    autopilotError: $("autopilotError"),
+    autopilotGrid: $("autopilotGrid"),
     localFileInput: $("localFileInput"),
     pickLocalFileBtn: $("pickLocalFileBtn"),
     localFileName: $("localFileName"),
@@ -532,6 +553,8 @@
         nichePreset: els.nichePreset.value,
         analysisMode: els.analysisMode.value,
         autoRender: els.autoRenderToggle.checked,
+        autopilotMode: state.autopilotMode,
+        autopilotStyle: state.autopilotStyle,
       };
       localStorage.setItem(STORAGE_PREFS, JSON.stringify(prefs));
     } catch (_) {}
@@ -581,8 +604,14 @@
       if (p.analysisMode) els.analysisMode.value = p.analysisMode;
       if (typeof p.autoRender === "boolean") {
         els.autoRenderToggle.checked = p.autoRender;
-        syncAnalyzeBtnLabel();
       }
+      if (typeof p.autopilotMode === "boolean") {
+        state.autopilotMode = p.autopilotMode;
+      }
+      if (p.autopilotStyle) {
+        state.autopilotStyle = p.autopilotStyle;
+      }
+      syncAutopilotModeUI();
 
       els.aspectRatioGroup.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.value === state.aspectRatio));
       els.cropModeGroup.classList.toggle("hidden", state.aspectRatio !== "9:16");
@@ -2287,18 +2316,73 @@
     els.batchUrlsInput.addEventListener("input", syncQueueUrlBadge);
   }
 
+  function syncAutopilotModeUI() {
+    const isAuto = Boolean(state.autopilotMode);
+    const isQueue = state.sourceMode === "queue";
+    if (els.autopilotModeToggle) els.autopilotModeToggle.checked = isAuto;
+    if (els.autopilotStyleBar) {
+      els.autopilotStyleBar.classList.toggle("hidden", !isAuto || isQueue);
+      els.autopilotStyleBar.querySelectorAll(".auto-style-card").forEach((b) => {
+        b.classList.toggle("active", b.dataset.autostyle === state.autopilotStyle);
+      });
+    }
+    document.querySelectorAll(".manual-only-ctrl").forEach((el) => {
+      el.classList.toggle("hidden", isAuto && !isQueue);
+    });
+    if (els.toggleManualStudioBtn) {
+      els.toggleManualStudioBtn.textContent = isAuto ? "🛠 Ручной редактор" : "✨ Вернуться в Автопилот";
+    }
+    syncAnalyzeBtnLabel();
+  }
+
   function syncAnalyzeBtnLabel() {
     const autoCut = els.autoRenderToggle?.checked;
     const lbl = els.analyzeBtn.querySelector(".btn-label");
     if (!lbl) return;
     if (state.sourceMode === "queue") {
       lbl.textContent = "🚀 Запустить конвейер очереди";
+    } else if (state.autopilotMode) {
+      lbl.textContent = state.sourceMode === "local" ? "✨ Загрузить и сделать готовые Shorts" : "✨ Сделать готовые Shorts";
     } else if (state.sourceMode === "local") {
       lbl.textContent = autoCut ? "🚀 Загрузить, оценить и нарезать MP4" : "Загрузить и открыть";
     } else {
       lbl.textContent = autoCut ? "🚀 Найти, оценить и нарезать MP4" : "Анализировать видео";
     }
   }
+
+  els.autopilotStyleBar?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".auto-style-card");
+    if (!btn) return;
+    state.autopilotStyle = btn.dataset.autostyle || "auto";
+    syncAutopilotModeUI();
+    saveStudioPrefs();
+  });
+
+  els.autopilotModeToggle?.addEventListener("change", () => {
+    state.autopilotMode = els.autopilotModeToggle.checked;
+    syncAutopilotModeUI();
+    saveStudioPrefs();
+  });
+
+  els.toggleManualStudioBtn?.addEventListener("click", () => {
+    if (state.autopilotMode) {
+      state.autopilotMode = false;
+      syncAutopilotModeUI();
+      saveStudioPrefs();
+      if (state.autopilotData?.analysis) {
+        populateWorkspace(state.autopilotData.analysis);
+        els.workspace.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    } else {
+      state.autopilotMode = true;
+      syncAutopilotModeUI();
+      saveStudioPrefs();
+      if (state.autopilotData) {
+        els.workspace.classList.add("hidden");
+        els.autopilotGallery.classList.remove("hidden");
+      }
+    }
+  });
 
   els.autoRenderToggle.addEventListener("change", () => {
     syncAnalyzeBtnLabel();
@@ -2316,7 +2400,7 @@
     els.youtubeSourceRow.classList.toggle("hidden", state.sourceMode !== "youtube");
     els.localSourceRow.classList.toggle("hidden", state.sourceMode !== "local");
     els.queueSourceRow.classList.toggle("hidden", state.sourceMode !== "queue");
-    syncAnalyzeBtnLabel();
+    syncAutopilotModeUI();
   });
 
   els.pickLocalFileBtn.addEventListener("click", () => els.localFileInput.click());
@@ -2338,6 +2422,11 @@
 
     if (state.sourceMode === "queue") {
       await startBatchUrlQueue();
+      return;
+    }
+
+    if (state.autopilotMode) {
+      await startAutopilotRun();
       return;
     }
 
@@ -3382,9 +3471,10 @@
       card.className = "history-card";
 
       const wrap = document.createElement("div");
-      wrap.className = "history-video-wrap";
+      wrap.className = `history-video-wrap${item.aspect_ratio === "16:9" ? " is-horizontal" : ""}`;
       const video = document.createElement("video");
       video.src = item.output_url;
+      if (item.cover_url) video.poster = item.cover_url;
       video.controls = true;
       video.preload = "metadata";
       wrap.appendChild(video);
@@ -3454,6 +3544,16 @@
       });
 
       actions.append(dl);
+      if (item.description || (item.hashtags && item.hashtags.length) || item.pinned_comment) {
+        const copyPub = document.createElement("button");
+        copyPub.type = "button";
+        copyPub.className = "btn btn-sm btn-ghost";
+        copyPub.title = "Копировать заголовок, описание, хэштеги и закреплённый комментарий";
+        copyPub.textContent = "📋";
+        copyPub.style.flex = "0 0 auto";
+        copyPub.addEventListener("click", () => copyPublishBundle(item, copyPub));
+        actions.append(copyPub);
+      }
       if (item.cover_url) {
         const cov = document.createElement("a");
         cov.className = "btn btn-sm btn-ghost";
@@ -3931,9 +4031,420 @@
     els.queueDashboard.classList.add("hidden");
   });
 
+  // ===== Autopilot 1-Click Factory & 9:16 Showcase Gallery =====
+  async function copyPublishBundle(item, btnEl) {
+    const tagsStr = Array.isArray(item.hashtags) ? item.hashtags.join(" ") : "";
+    const text = [
+      item.short_title ? `Заголовок:\n${item.short_title}` : "",
+      item.description ? `\nОписание:\n${item.description}` : "",
+      tagsStr ? `\nХэштеги:\n${tagsStr}` : "",
+      item.pinned_comment ? `\nЗакреплённый комментарий:\n${item.pinned_comment}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      if (btnEl) {
+        const prev = btnEl.textContent;
+        btnEl.textContent = "✓";
+        setTimeout(() => (btnEl.textContent = prev), 1400);
+      }
+    } catch (_) {}
+  }
+
+  function updateAutoZipButton() {
+    if (!els.downloadAutoZipBtn) return;
+    const readyItems = (state.autopilotData?.items || []).filter((it) => it.status === "done" && it.job_id);
+    const chosen = readyItems.filter((it) => state.autopilotSelectedIds.has(it.job_id));
+    els.downloadAutoZipBtn.classList.toggle("hidden", readyItems.length === 0);
+    els.downloadAutoZipBtn.disabled = chosen.length === 0;
+    els.downloadAutoZipBtn.textContent = `📦 Скачать выбранные (${chosen.length}) ZIP`;
+  }
+
+  async function startAutopilotRun() {
+    showError(els.autopilotError, "");
+    const count = parseInt(els.shortsCount.value, 10) || 3;
+    const dur = parseInt(els.targetDuration.value, 10) || 45;
+
+    if (state.sourceMode === "local") {
+      if (!state.localFile) {
+        showError(els.analyzeError, "Выберите видеофайл с диска.");
+        return;
+      }
+    } else {
+      const url = els.youtubeUrl.value.trim();
+      if (!url) {
+        showError(els.analyzeError, "Введите ссылку на видео с YouTube.");
+        return;
+      }
+    }
+
+    els.analyzeBtn.disabled = true;
+    els.analyzeSpinner.classList.remove("hidden");
+    els.analyzeBtn.querySelector(".btn-label").textContent = "Запускаем автопилот...";
+
+    try {
+      let resp;
+      if (state.sourceMode === "local") {
+        const fd = new FormData();
+        fd.append("file", state.localFile);
+        fd.append("style", state.autopilotStyle);
+        fd.append("shorts_count", String(count));
+        fd.append("target_duration", String(dur));
+        fd.append("niche_preset", els.nichePreset.value || "general");
+        fd.append("mode", els.analysisMode.value || "auto");
+        if (getSavedKey()) fd.append("gemini_api_key", getSavedKey());
+        fd.append("gemini_model", getSavedModel());
+        if (state.musicFile) fd.append("music_file", state.musicFile);
+        if (state.watermarkFile) fd.append("watermark_file", state.watermarkFile);
+        resp = await fetch("/api/autopilot/upload", { method: "POST", body: fd });
+      } else {
+        resp = await fetch("/api/autopilot", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            url: els.youtubeUrl.value.trim(),
+            style: state.autopilotStyle,
+            shorts_count: count,
+            target_duration: dur,
+            niche_preset: els.nichePreset.value || "general",
+            mode: els.analysisMode.value || "auto",
+            gemini_api_key: getSavedKey() || null,
+            gemini_model: getSavedModel(),
+            cookies_browser: getSavedCookiesBrowser() || null,
+            proxy_url: getSavedProxy() || null,
+            music_file: state.musicFile || null,
+            watermark_file: state.watermarkFile || null,
+          }),
+        });
+      }
+
+      const run = await resp.json();
+      if (!resp.ok) throw new Error(run.detail || "Не удалось запустить автопилот.");
+
+      state.autopilotRunId = run.run_id;
+      state.autopilotData = run;
+      state.autopilotSelectedIds = new Set();
+      els.autopilotGrid.innerHTML = "";
+      els.workspace.classList.add("hidden");
+      els.autopilotGallery.classList.remove("hidden");
+      try { sessionStorage.setItem(SESSION_ACTIVE_AUTOPILOT, run.run_id); } catch (_) {}
+
+      renderAutopilotGallery(run);
+      pollAutopilotRun(run.run_id);
+      els.autopilotGallery.scrollIntoView({ behavior: "smooth", block: "start" });
+    } catch (err) {
+      showError(els.analyzeError, err.message || "Ошибка автопилота.");
+    } finally {
+      els.analyzeBtn.disabled = false;
+      els.analyzeSpinner.classList.add("hidden");
+      syncAnalyzeBtnLabel();
+    }
+  }
+
+  function renderAutopilotGallery(run) {
+    if (!run) return;
+    state.autopilotData = run;
+
+    if (run.detected_scene) {
+      els.autopilotSceneBadge.textContent = run.detected_scene;
+      els.autopilotSceneBadge.classList.remove("hidden");
+    } else {
+      els.autopilotSceneBadge.classList.add("hidden");
+    }
+
+    const doneCount = (run.items || []).filter((i) => i.status === "done").length;
+    if (run.status === "done") {
+      els.autopilotSubtitle.textContent = `Готово ${doneCount} видео из «${run.video?.title || ""}» — посмотрите, отметьте лучшие и скачайте.`;
+      els.autopilotProgressBox.classList.add("hidden");
+    } else if (run.status === "error") {
+      els.autopilotProgressBox.classList.add("hidden");
+      showError(els.autopilotError, run.error || "Ошибка при автоматической сборке.");
+    } else {
+      showError(els.autopilotError, "");
+      els.autopilotProgressBox.classList.remove("hidden");
+      els.autopilotStageText.textContent = run.stage || "Обработка...";
+      els.autopilotPercentText.textContent = `${run.progress || 0}%`;
+      els.autopilotProgressFill.style.width = `${run.progress || 0}%`;
+      els.autopilotSubtitle.textContent = run.video?.title
+        ? `Работаем над «${run.video.title}» — ролики появятся прямо здесь по мере готовности.`
+        : "Автопилот анализирует видео и сам собирает готовые ролики к публикации...";
+    }
+
+    els.openAutoStudioBtn.classList.toggle("hidden", !run.analysis);
+
+    const items = run.items || [];
+    const maxScore = Math.max(0, ...items.map((x) => x.viral_metrics?.overall_score || 0));
+
+    items.forEach((it, idx) => {
+      let card = els.autopilotGrid.querySelector(`.auto-card[data-pack-id="${CSS.escape(it.pack_id)}"]`);
+      const prevState = card ? card.dataset.state : null;
+      const curState = it.status === "done" ? "done" : it.status === "error" ? "error" : "rendering";
+
+      if (!card) {
+        card = document.createElement("div");
+        card.className = "auto-card";
+        card.dataset.packId = it.pack_id;
+        card.dataset.state = curState;
+        els.autopilotGrid.appendChild(card);
+      }
+
+      if (curState === "rendering") {
+        if (prevState !== "rendering" || !card.querySelector(".auto-placeholder")) {
+          const vm = it.viral_metrics;
+          const sc = vm ? Math.round(vm.overall_score || 0) : 0;
+          const tier = sc >= 80 ? "tier-high" : sc >= 65 ? "tier-mid" : "tier-low";
+          card.innerHTML =
+            `<div class="auto-video-frame">` +
+              (vm ? `<div class="history-score-badge ${tier}">${sc}/100 • ${escapeHtml(vm.grade || "A")}</div>` : "") +
+              `<div class="auto-placeholder">` +
+                `<div class="auto-placeholder-pct">${it.progress || 0}%</div>` +
+                `<div class="auto-placeholder-track"><div class="auto-placeholder-fill" style="width:${it.progress || 0}%"></div></div>` +
+                `<div class="auto-placeholder-stage">${escapeHtml(it.stage || "Сборка...")}</div>` +
+              `</div>` +
+            `</div>` +
+            `<div class="auto-card-body">` +
+              (it.style_badge ? `<span class="auto-style-tag">${escapeHtml(it.style_badge)}</span>` : "") +
+              `<div class="auto-card-title">${escapeHtml(it.short_title || `Вариант #${idx + 1}`)}</div>` +
+            `</div>`;
+        } else {
+          const pctEl = card.querySelector(".auto-placeholder-pct");
+          const fillEl = card.querySelector(".auto-placeholder-fill");
+          const stgEl = card.querySelector(".auto-placeholder-stage");
+          if (pctEl) pctEl.textContent = `${it.progress || 0}%`;
+          if (fillEl) fillEl.style.width = `${it.progress || 0}%`;
+          if (stgEl) stgEl.textContent = it.stage || "Сборка...";
+        }
+        card.dataset.state = "rendering";
+        return;
+      }
+
+      if (curState === "error") {
+        if (prevState !== "error") {
+          card.dataset.state = "error";
+          card.innerHTML =
+            `<div class="auto-video-frame"><div class="auto-placeholder"><div class="q-pill-err">Ошибка рендера</div><div class="auto-placeholder-stage">${escapeHtml(it.error || "Сбой")}</div></div></div>` +
+            `<div class="auto-card-body"><div class="auto-card-title">${escapeHtml(it.short_title || "")}</div></div>`;
+        }
+        return;
+      }
+
+      // Transition to DONE: render playable 9:16 card ONCE (never flicker existing <video>!)
+      if (prevState !== "done") {
+        card.dataset.state = "done";
+        const vm = it.viral_metrics;
+        const sc = vm ? Math.round(vm.overall_score || 0) : 0;
+        const isBest = items.length > 1 && sc > 0 && sc === maxScore && idx === 0;
+        if (it.job_id && (sc >= 68 || idx === 0)) {
+          state.autopilotSelectedIds.add(it.job_id);
+        }
+        const isSel = it.job_id && state.autopilotSelectedIds.has(it.job_id);
+        card.classList.toggle("selected", Boolean(isSel));
+
+        card.innerHTML = "";
+        const frame = document.createElement("div");
+        frame.className = "auto-video-frame";
+
+        const video = document.createElement("video");
+        video.src = it.output_url;
+        if (it.cover_url) video.poster = it.cover_url;
+        video.controls = true;
+        video.preload = "metadata";
+        frame.appendChild(video);
+
+        const topLeft = document.createElement("div");
+        topLeft.className = "auto-card-top-left";
+        if (isBest) {
+          const bestPill = document.createElement("span");
+          bestPill.className = "auto-best-pill";
+          bestPill.textContent = "🏆 Лучший выбор";
+          topLeft.appendChild(bestPill);
+        }
+        if (it.job_id) {
+          const selBtn = document.createElement("button");
+          selBtn.type = "button";
+          selBtn.className = `auto-select-pill${isSel ? " is-selected" : ""}`;
+          selBtn.textContent = isSel ? "✓ Выбран" : "+ Выбрать";
+          selBtn.addEventListener("click", () => {
+            if (state.autopilotSelectedIds.has(it.job_id)) {
+              state.autopilotSelectedIds.delete(it.job_id);
+              selBtn.classList.remove("is-selected");
+              selBtn.textContent = "+ Выбрать";
+              card.classList.remove("selected");
+            } else {
+              state.autopilotSelectedIds.add(it.job_id);
+              selBtn.classList.add("is-selected");
+              selBtn.textContent = "✓ Выбран";
+              card.classList.add("selected");
+            }
+            updateAutoZipButton();
+          });
+          topLeft.appendChild(selBtn);
+        }
+        frame.appendChild(topLeft);
+
+        if (vm) {
+          const tier = sc >= 80 ? "tier-high" : sc >= 65 ? "tier-mid" : "tier-low";
+          const scBadge = document.createElement("div");
+          scBadge.className = `history-score-badge ${tier}`;
+          scBadge.textContent = `${sc}/100 • ${vm.grade || "A"}`;
+          frame.appendChild(scBadge);
+        }
+
+        const body = document.createElement("div");
+        body.className = "auto-card-body";
+
+        if (it.style_badge) {
+          const st = document.createElement("span");
+          st.className = "auto-style-tag";
+          st.textContent = it.style_badge;
+          body.appendChild(st);
+        }
+
+        const title = document.createElement("div");
+        title.className = "auto-card-title";
+        title.textContent = it.short_title || "Готовый ролик";
+        body.appendChild(title);
+
+        if (vm) {
+          const vline = document.createElement("div");
+          vline.className = "history-viral-line";
+          vline.textContent = `Шанс залёта: ${vm.viral_probability}% • ${vm.verdict}`;
+          body.appendChild(vline);
+
+          const mini = document.createElement("div");
+          mini.className = "history-mini-metrics";
+          mini.innerHTML =
+            `<span class="hm-pill">Хук ${vm.hook_score}</span>` +
+            `<span class="hm-pill">Интерес ${vm.interest_score}</span>` +
+            `<span class="hm-pill">Вовлеч. ${vm.engagement_score}</span>` +
+            `<span class="hm-pill">Удерж. ${vm.retention_score}</span>`;
+          body.appendChild(mini);
+        }
+
+        const durMeta = document.createElement("div");
+        durMeta.className = "history-meta";
+        durMeta.textContent = `9:16 • ${it.duration ? it.duration.toFixed(1) + " сек" : ""} • готов к публикации`;
+        body.appendChild(durMeta);
+
+        const actions = document.createElement("div");
+        actions.className = "auto-card-actions";
+
+        const dl = document.createElement("a");
+        dl.className = "btn btn-sm btn-primary btn-dl-main";
+        dl.href = `${it.output_url}?download=1`;
+        dl.setAttribute("download", it.download_filename || `short_${it.job_id}.mp4`);
+        dl.textContent = "⬇ Скачать MP4";
+        actions.appendChild(dl);
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "btn btn-sm btn-secondary";
+        copyBtn.title = "Копировать заголовок, описание, хэштеги и закреплённый комментарий";
+        copyBtn.textContent = "📋 Текст";
+        copyBtn.addEventListener("click", () => copyPublishBundle(it, copyBtn));
+        actions.appendChild(copyBtn);
+
+        if (it.cover_url) {
+          const cov = document.createElement("a");
+          cov.className = "btn btn-sm btn-ghost";
+          cov.href = `${it.cover_url}?download=1`;
+          cov.title = "Скачать обложку JPG";
+          cov.textContent = "🖼️";
+          actions.appendChild(cov);
+        }
+
+        if (it.srt_url) {
+          const srt = document.createElement("a");
+          srt.className = "btn btn-sm btn-ghost";
+          srt.href = `${it.srt_url}?download=1`;
+          srt.title = "Скачать субтитры .SRT";
+          srt.textContent = "📄";
+          actions.appendChild(srt);
+        }
+
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "btn btn-sm btn-ghost";
+        editBtn.title = "Доработать этот ролик в ручной студии";
+        editBtn.textContent = "✏";
+        editBtn.addEventListener("click", () => {
+          if (state.autopilotData?.analysis) {
+            state.autopilotMode = false;
+            syncAutopilotModeUI();
+            populateWorkspace(state.autopilotData.analysis);
+            const pIdx = state.packs.findIndex((p) => p.pack_id === it.pack_id);
+            if (pIdx >= 0) {
+              state.activePackIndex = pIdx;
+              loadActivePack();
+            }
+            els.workspace.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
+        });
+        actions.appendChild(editBtn);
+
+        body.appendChild(actions);
+        card.append(frame, body);
+      }
+    });
+
+    // When all done, ensure cards are ordered in DOM by descending viral score
+    if (run.status === "done") {
+      items.forEach((it) => {
+        const card = els.autopilotGrid.querySelector(`.auto-card[data-pack-id="${CSS.escape(it.pack_id)}"]`);
+        if (card) els.autopilotGrid.appendChild(card);
+      });
+    }
+
+    updateAutoZipButton();
+  }
+
+  function pollAutopilotRun(runId) {
+    if (state.autopilotPollTimer) clearInterval(state.autopilotPollTimer);
+    const tick = async () => {
+      try {
+        const resp = await fetch(`/api/autopilot/${encodeURIComponent(runId)}`);
+        if (!resp.ok) {
+          clearInterval(state.autopilotPollTimer);
+          state.autopilotPollTimer = null;
+          try { sessionStorage.removeItem(SESSION_ACTIVE_AUTOPILOT); } catch (_) {}
+          return;
+        }
+        const run = await resp.json();
+        renderAutopilotGallery(run);
+        if (run.status === "done" || run.status === "error") {
+          clearInterval(state.autopilotPollTimer);
+          state.autopilotPollTimer = null;
+          try { sessionStorage.removeItem(SESSION_ACTIVE_AUTOPILOT); } catch (_) {}
+          loadHistory();
+          refreshCacheStats();
+        }
+      } catch (_) {}
+    };
+    tick();
+    state.autopilotPollTimer = setInterval(tick, 1100);
+  }
+
+  els.downloadAutoZipBtn?.addEventListener("click", () => {
+    const ids = [...state.autopilotSelectedIds];
+    if (!ids.length) return;
+    const base = (state.autopilotData?.video?.title || "clippulse_ready").slice(0, 34);
+    downloadJobsZip(ids, base);
+  });
+
+  els.openAutoStudioBtn?.addEventListener("click", () => {
+    if (!state.autopilotData?.analysis) return;
+    state.autopilotMode = false;
+    syncAutopilotModeUI();
+    populateWorkspace(state.autopilotData.analysis);
+    els.workspace.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+
   // ===== Init =====
   async function init() {
     restoreStudioPrefs();
+    syncAutopilotModeUI();
     refreshAiStatusPill();
     loadProfiles();
     try {
@@ -3955,6 +4466,25 @@
       }
     } catch (_) {}
     loadHistory();
+    // Reconnect to any in-progress Autopilot run after page reload
+    try {
+      const autoId = sessionStorage.getItem(SESSION_ACTIVE_AUTOPILOT);
+      if (autoId) {
+        const ra = await fetch(`/api/autopilot/${encodeURIComponent(autoId)}`);
+        if (ra.ok) {
+          const run = await ra.json();
+          els.autopilotGallery.classList.remove("hidden");
+          renderAutopilotGallery(run);
+          if (run.status !== "done" && run.status !== "error") {
+            pollAutopilotRun(autoId);
+          } else {
+            sessionStorage.removeItem(SESSION_ACTIVE_AUTOPILOT);
+          }
+        } else {
+          sessionStorage.removeItem(SESSION_ACTIVE_AUTOPILOT);
+        }
+      }
+    } catch (_) {}
     // Reconnect to any in-progress single render job after page reload
     try {
       const pendingId = sessionStorage.getItem(SESSION_ACTIVE_JOB);
