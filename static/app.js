@@ -4402,6 +4402,7 @@
 
   function pollAutopilotRun(runId) {
     if (state.autopilotPollTimer) clearInterval(state.autopilotPollTimer);
+    let failCount = 0;
     const tick = async () => {
       try {
         const resp = await fetch(`/api/autopilot/${encodeURIComponent(runId)}`);
@@ -4409,8 +4410,14 @@
           clearInterval(state.autopilotPollTimer);
           state.autopilotPollTimer = null;
           try { sessionStorage.removeItem(SESSION_ACTIVE_AUTOPILOT); } catch (_) {}
+          els.autopilotProgressBox.classList.add("hidden");
+          const msg = resp.status === 404
+            ? "Сессия была прервана (например, после перезапуска сервера). Нажмите «✨ Сделать готовые Shorts» ещё раз."
+            : `Ошибка получения статуса (HTTP ${resp.status}). Попробуйте запустить снова.`;
+          showError(els.autopilotError, msg);
           return;
         }
+        failCount = 0;
         const run = await resp.json();
         renderAutopilotGallery(run);
         if (run.status === "done" || run.status === "error") {
@@ -4420,7 +4427,15 @@
           loadHistory();
           refreshCacheStats();
         }
-      } catch (_) {}
+      } catch (_) {
+        failCount++;
+        if (failCount >= 5) {
+          clearInterval(state.autopilotPollTimer);
+          state.autopilotPollTimer = null;
+          els.autopilotProgressBox.classList.add("hidden");
+          showError(els.autopilotError, "Потеряна связь с локальным сервером ClipPulse. Проверьте, запущен ли сервер, и повторите.");
+        }
+      }
     };
     tick();
     state.autopilotPollTimer = setInterval(tick, 1100);
