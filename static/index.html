@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ClipPulse — Автопилот Shorts из YouTube и видео</title>
-  <link rel="stylesheet" href="/styles.css?v=2.7" />
+  <link rel="stylesheet" href="/styles.css?v=2.8" />
 </head>
 <body>
   <div class="bg-glow bg-glow-1"></div>
@@ -20,18 +20,18 @@
           </div>
           <div>
             <div class="brand-name">ClipPulse <span class="ver-tag">2.4</span></div>
-            <div class="brand-sub">YouTube & локальные видео → студия Shorts</div>
+            <div class="brand-sub">Готовые Shorts из YouTube и видео</div>
           </div>
         </div>
 
       <div class="topbar-actions">
-        <span id="gpuBadge" class="mode-pill gpu-pill" title="Определённый видеокодировщик FFmpeg">⚡ Кодек: ...</span>
-        <button id="cacheBtn" class="mode-pill cache-pill" type="button" title="Размер локального кэша (нажмите, чтобы очистить)">
-          <span id="cacheStatusText">Кэш: 0 МБ</span>
+        <span id="gpuBadge" class="mode-pill gpu-pill" title="Определение ускорения видеокарты...">⚡ Проверка GPU...</span>
+        <button id="cacheBtn" class="mode-pill cache-pill" type="button" title="Временные скачанные видео — нажмите, чтобы очистить место на диске">
+          <span id="cacheStatusText">🗑 Кэш: 0 МБ</span>
         </button>
-        <button id="openSettingsBtn" class="mode-pill" type="button" title="Настроить Gemini API ключ">
+        <button id="openSettingsBtn" class="mode-pill" type="button" title="Настройки ИИ (Gemini), YouTube Cookies и кэша">
           <span class="status-dot" id="aiStatusDot"></span>
-          <span id="aiStatusText">Локальный режим</span>
+          <span id="aiStatusText">Настройки</span>
           <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <circle cx="12" cy="12" r="3"></circle>
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
@@ -42,141 +42,173 @@
   </header>
 
   <main class="container main-content">
-    <!-- Hero / URL Input -->
+    <!-- Hero / 1-2-3 Guided Creator -->
     <section class="hero-card">
       <div class="hero-head">
-        <h1>Вставьте видео — получите <span class="gradient-text">готовые Shorts к публикации</span></h1>
-        <p class="hero-desc">
-          Автопилот сам вырежет лучшие моменты (без интро и [MUSIC]), подберёт кадрирование, неоновую физику, субтитры, хук и звук — вам останется только выбрать лучшие и скачать.
-        </p>
-      </div>
-
-      <div class="source-mode-tabs" id="sourceModeTabs">
-        <button type="button" class="source-tab active" data-source="youtube">🔗 Ссылка YouTube</button>
-        <button type="button" class="source-tab" data-source="local">📁 Видео с диска (MP4 / MOV / MKV)</button>
-        <button type="button" class="source-tab" data-source="queue">📋 Очередь ссылок (до 10)</button>
+        <h1>Готовые Shorts <span class="gradient-text">за 1 клик</span></h1>
+        <div class="hero-steps-strip" aria-label="Как это работает">
+          <span class="hero-step-chip"><span class="step-dot">1</span> Вставьте видео</span>
+          <span class="hero-step-arrow">→</span>
+          <span class="hero-step-chip"><span class="step-dot">2</span> Выберите стиль</span>
+          <span class="hero-step-arrow">→</span>
+          <span class="hero-step-chip"><span class="step-dot">3</span> Скачайте лучшие ролики</span>
+        </div>
       </div>
 
       <form id="analyzeForm" class="url-form">
-        <div id="youtubeSourceRow" class="url-input-wrap">
-          <svg class="url-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
-            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
-          </svg>
-          <input
-            id="youtubeUrl"
-            type="url"
-            placeholder="https://www.youtube.com/watch?v=..."
-            autocomplete="off"
-          />
-          <button id="clearUrlBtn" type="button" class="clear-btn hidden" aria-label="Очистить">×</button>
-        </div>
+        <!-- Step 1: Source -->
+        <div class="wizard-block">
+          <div class="wizard-step-head">
+            <span class="wizard-num">1</span>
+            <span class="wizard-label">Откуда взять видео?</span>
+            <div class="source-mode-tabs" id="sourceModeTabs">
+              <button type="button" class="source-tab active" data-source="youtube">🔗 Ссылка YouTube</button>
+              <button type="button" class="source-tab" data-source="local">📁 Файл с диска</button>
+              <button type="button" class="source-tab" data-source="queue">📋 Несколько ссылок</button>
+            </div>
+          </div>
 
-        <div id="localSourceRow" class="local-upload-box hidden">
-          <input id="localFileInput" type="file" accept=".mp4,.mkv,.mov,.webm,.avi,.m4v,video/*" class="hidden" />
-          <button id="pickLocalFileBtn" type="button" class="btn btn-secondary">📁 Выбрать видеофайл</button>
-          <span id="localFileName" class="muted">Файл не выбран (записи OBS, подкасты, MP4/MOV/MKV)</span>
-        </div>
+          <div id="youtubeSourceRow" class="url-input-wrap">
+            <svg class="url-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+              <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
+            </svg>
+            <input
+              id="youtubeUrl"
+              type="url"
+              placeholder="Вставьте ссылку на ролик YouTube (например, youtube.com/watch?v=...)"
+              autocomplete="off"
+            />
+            <button id="pasteUrlBtn" type="button" class="paste-inline-btn" title="Вставить ссылку из буфера обмена">📋 Вставить</button>
+            <button id="clearUrlBtn" type="button" class="clear-btn hidden" aria-label="Очистить">×</button>
+          </div>
 
-        <div id="queueSourceRow" class="queue-upload-box hidden">
-          <textarea
-            id="batchUrlsInput"
-            rows="4"
-            placeholder="Вставьте 2–10 ссылок YouTube (каждая с новой строки)...&#10;https://www.youtube.com/watch?v=...&#10;https://youtu.be/..."
-          ></textarea>
-          <div class="queue-options-row">
-            <label class="inline-select">
-              <span>Мин. балл виральности</span>
-              <select id="queueMinScoreSelect">
-                <option value="0">0+ (брать все)</option>
-                <option value="65">≥ 65 / 100</option>
-                <option value="70">≥ 70 / 100</option>
-                <option value="75" selected>≥ 75 / 100 (хорошие)</option>
-                <option value="80">≥ 80 / 100 (хиты)</option>
-                <option value="85">≥ 85 / 100 (только топ)</option>
-                <option value="90">≥ 90 / 100 (ультра)</option>
-              </select>
-            </label>
-            <span id="queueUrlCount" class="badge">0 ссылок</span>
-            <small class="muted">Отсеивает слабые ролики ниже порога, собирает лучшие MP4 по профилю и даёт ZIP</small>
+          <div id="localSourceRow" class="local-upload-box hidden">
+            <input id="localFileInput" type="file" accept=".mp4,.mkv,.mov,.webm,.avi,.m4v,video/*" class="hidden" />
+            <button id="pickLocalFileBtn" type="button" class="btn btn-secondary">📁 Выбрать видео с компьютера</button>
+            <span id="localFileName" class="muted">Поддерживаются MP4, MOV, MKV, WEBM (подкасты, записи экрана, стримы)</span>
+          </div>
+
+          <div id="queueSourceRow" class="queue-upload-box hidden">
+            <textarea
+              id="batchUrlsInput"
+              rows="4"
+              placeholder="Вставьте от 2 до 10 ссылок YouTube — каждая с новой строки:&#10;https://www.youtube.com/watch?v=...&#10;https://youtu.be/..."
+            ></textarea>
+            <div class="queue-options-row">
+              <label class="inline-select">
+                <span>Отбирать ролики от</span>
+                <select id="queueMinScoreSelect">
+                  <option value="0">Все подряд (0+)</option>
+                  <option value="65">≥ 65 / 100</option>
+                  <option value="70">≥ 70 / 100</option>
+                  <option value="75" selected>≥ 75 / 100 (хорошие)</option>
+                  <option value="80">≥ 80 / 100 (сильные)</option>
+                  <option value="85">≥ 85 / 100 (только топ)</option>
+                  <option value="90">≥ 90 / 100 (ультра)</option>
+                </select>
+              </label>
+              <span id="queueUrlCount" class="badge">0 ссылок</span>
+              <small class="muted">Слабые моменты отсеются автоматически — лучшие соберутся в один ZIP</small>
+            </div>
           </div>
         </div>
 
-        <!-- Autopilot Style Picker (visible in Autopilot mode) -->
-        <div id="autopilotStyleBar" class="autopilot-style-grid">
-          <button type="button" class="auto-style-card active" data-autostyle="auto">
-            <strong>✨ Умный автопилот</strong>
-            <small>Сам решает: спикер → Face AI, мульт/игра → полный кадр + физика</small>
-          </button>
-          <button type="button" class="auto-style-card" data-autostyle="physics">
-            <strong>🎮 Всегда с физикой снизу</strong>
-            <small>Каждый готовый шортс получает свою неоновую физическую игру + ноты</small>
-          </button>
-          <button type="button" class="auto-style-card" data-autostyle="clean">
-            <strong>🎙 Чистый стиль</strong>
-            <small>Без физики: полный кадр или Face AI, Hormozi-субтитры, хук и SFX</small>
-          </button>
+        <!-- Step 2: Style Picker (visible in Autopilot mode) -->
+        <div id="autopilotStyleBar" class="wizard-block">
+          <div class="wizard-step-head">
+            <span class="wizard-num">2</span>
+            <span class="wizard-label">Как оформить готовые ролики?</span>
+          </div>
+          <div class="autopilot-style-grid">
+            <button type="button" class="auto-style-card active" data-autostyle="auto">
+              <div class="auto-style-head">
+                <strong>✨ Умный автопилот</strong>
+                <span class="rec-tag">Рекомендуем</span>
+              </div>
+              <small>Сам определит тип видео: для спикера — трекинг лица, для анимации и игр — полный кадр + залипательная физика</small>
+            </button>
+            <button type="button" class="auto-style-card" data-autostyle="physics">
+              <div class="auto-style-head">
+                <strong>🎮 Всегда с игрой снизу</strong>
+              </div>
+              <small>Сверху ваше видео, снизу яркая неоновая физика со звуками, по центру крупные субтитры</small>
+            </button>
+            <button type="button" class="auto-style-card" data-autostyle="clean">
+              <div class="auto-style-head">
+                <strong>🎙 Чистый стиль</strong>
+              </div>
+              <small>Без нижней анимации: аккуратное кадрирование, субтитры Hormozi, заголовок и чистый звук</small>
+            </button>
+          </div>
         </div>
 
-        <div class="analyze-controls">
-          <label class="inline-select">
-            <span>Вариантов</span>
-            <select id="shortsCount">
-              <option value="1">1 ролик</option>
-              <option value="2">2 ролика</option>
-              <option value="3" selected>3 ролика</option>
-              <option value="4">4 ролика</option>
-              <option value="5">5 роликов</option>
-            </select>
-          </label>
+        <!-- Step 3: Quantity + Action -->
+        <div class="wizard-block wizard-go-block">
+          <div class="analyze-controls">
+            <div class="wizard-step-inline">
+              <span class="wizard-num" id="goStepNum">3</span>
+            </div>
 
-          <label class="inline-select">
-            <span>Длительность</span>
-            <select id="targetDuration">
-              <option value="30">до 30 сек</option>
-              <option value="45" selected>до 45 сек</option>
-              <option value="55">до 55 сек</option>
-              <option value="60">до 60 сек</option>
-            </select>
-          </label>
+            <label class="inline-select">
+              <span>Сколько роликов</span>
+              <select id="shortsCount">
+                <option value="1">1 ролик</option>
+                <option value="2">2 ролика</option>
+                <option value="3" selected>3 ролика</option>
+                <option value="4">4 ролика</option>
+                <option value="5">5 роликов</option>
+              </select>
+            </label>
 
-          <label class="inline-select manual-only-ctrl hidden">
-            <span>Ниша</span>
-            <select id="nichePreset">
-              <option value="general" selected>Универсальный</option>
-              <option value="podcast">Подкаст / Инсайты</option>
-              <option value="humor">Юмор / Стримы</option>
-              <option value="education">Обучение / Гайды</option>
-              <option value="aggressive_hook">🔥 Агрессивный хук</option>
-              <option value="business">Бизнес / Деньги</option>
-              <option value="custom">Свой промпт...</option>
-            </select>
-          </label>
+            <label class="inline-select">
+              <span>Длина каждого</span>
+              <select id="targetDuration">
+                <option value="30">до 30 сек</option>
+                <option value="45" selected>до 45 сек</option>
+                <option value="55">до 55 сек</option>
+                <option value="60">до 60 сек</option>
+              </select>
+            </label>
 
-          <label class="inline-select manual-only-ctrl hidden">
-            <span>Анализ</span>
-            <select id="analysisMode">
-              <option value="auto" selected>Гибридный (Авто)</option>
-              <option value="ai">ИИ (Gemini 4)</option>
-              <option value="local">Локально (без ключа)</option>
-            </select>
-          </label>
+            <label class="inline-select manual-only-ctrl hidden">
+              <span>Ниша</span>
+              <select id="nichePreset">
+                <option value="general" selected>Универсальный</option>
+                <option value="podcast">Подкаст / Инсайты</option>
+                <option value="humor">Юмор / Стримы</option>
+                <option value="education">Обучение / Гайды</option>
+                <option value="aggressive_hook">🔥 Агрессивный хук</option>
+                <option value="business">Бизнес / Деньги</option>
+                <option value="custom">Свой промпт...</option>
+              </select>
+            </label>
 
-          <button id="analyzeBtn" type="submit" class="btn btn-primary btn-auto-go">
-            <span class="btn-label">✨ Сделать готовые Shorts</span>
-            <span class="spinner hidden" id="analyzeSpinner"></span>
-          </button>
+            <label class="inline-select manual-only-ctrl hidden">
+              <span>Анализ</span>
+              <select id="analysisMode">
+                <option value="auto" selected>Авто (бесплатно / ИИ)</option>
+                <option value="ai">ИИ (Gemini 4)</option>
+                <option value="local">Локально (бесплатно)</option>
+              </select>
+            </label>
+
+            <button id="analyzeBtn" type="submit" class="btn btn-primary btn-auto-go">
+              <span class="btn-label">✨ Сделать 3 готовых Shorts</span>
+              <span class="spinner hidden" id="analyzeSpinner"></span>
+            </button>
+          </div>
         </div>
 
         <div class="auto-cut-bar">
-          <label class="uniq-check auto-cut-check">
-            <input type="checkbox" id="autopilotModeToggle" checked />
-            <span><strong>Полный автопилот</strong> — без ручных настроек, сразу готовые ролики на выбор</span>
-          </label>
+          <input type="checkbox" id="autopilotModeToggle" checked class="hidden" />
+          <span id="modeHintText" class="mode-hint-text">
+            <strong>Автопилот включён:</strong> программа сама подберёт моменты, субтитры и оформление — ничего настраивать не нужно.
+          </span>
           <div class="auto-bar-right">
             <label class="uniq-check manual-only-ctrl hidden">
               <input type="checkbox" id="autoRenderToggle" checked />
-              <span>Автонарезка</span>
+              <span>Сразу нарезать MP4</span>
             </label>
             <label class="inline-select inline-select-sm hero-profile-select manual-only-ctrl hidden">
               <span>📁 Профиль</span>
@@ -185,13 +217,13 @@
               </select>
             </label>
             <button id="toggleManualStudioBtn" type="button" class="btn btn-sm btn-ghost">
-              🛠 Ручной редактор
+              🛠 Ручная настройка →
             </button>
           </div>
         </div>
 
         <div id="customPromptRow" class="custom-prompt-row hidden">
-          <input id="customPromptInput" type="text" placeholder="Укажите фокус для Gemini (например: вырезай только споры и жёсткие выводы гостей)..." />
+          <input id="customPromptInput" type="text" placeholder="Опишите, какие моменты искать (например: только смешные диалоги и острые выводы)..." />
         </div>
       </form>
 
@@ -204,18 +236,27 @@
       <div class="autopilot-gal-head">
         <div>
           <div class="autopilot-title-row">
-            <h2>🎬 Готовые ролики к публикации</h2>
+            <h2>🎬 Ваши готовые Shorts</h2>
             <span id="autopilotSceneBadge" class="badge badge-accent hidden"></span>
           </div>
-          <p id="autopilotSubtitle" class="panel-sub">Выберите понравившиеся ролики и скачайте их одним кликом</p>
+          <p id="autopilotSubtitle" class="panel-sub">Посмотрите варианты ниже, отметьте лучшие и скачайте</p>
         </div>
         <div class="autopilot-gal-actions">
           <button id="downloadAutoZipBtn" type="button" class="btn btn-sm btn-success hidden">📦 Скачать выбранные (0) ZIP</button>
-          <button id="openAutoStudioBtn" type="button" class="btn btn-sm btn-secondary hidden">🛠 Открыть в ручной студии</button>
+          <button id="openAutoStudioBtn" type="button" class="btn btn-sm btn-secondary hidden">🛠 Доработать вручную</button>
         </div>
       </div>
 
       <div id="autopilotProgressBox" class="progress-box hidden">
+        <div class="auto-stepper" id="autopilotStepper">
+          <div class="auto-step active" data-step="1"><span class="auto-step-dot">1</span><span>Анализ</span></div>
+          <div class="auto-step-line"></div>
+          <div class="auto-step" data-step="2"><span class="auto-step-dot">2</span><span>Загрузка</span></div>
+          <div class="auto-step-line"></div>
+          <div class="auto-step" data-step="3"><span class="auto-step-dot">3</span><span>Монтаж</span></div>
+          <div class="auto-step-line"></div>
+          <div class="auto-step" data-step="4"><span class="auto-step-dot">4</span><span>Готово</span></div>
+        </div>
         <div class="progress-top">
           <span id="autopilotStageText">Запуск автопилота...</span>
           <strong id="autopilotPercentText">5%</strong>
@@ -707,188 +748,195 @@
           </div>
 
           <!-- Content Uniqualization -->
-          <div class="setting-group">
-            <div class="setting-label-row">
-              <span class="setting-label">Уникализация контента</span>
+          <details class="studio-accordion">
+            <summary class="studio-accordion-summary">
+              <span>✨ Уникализация и эффекты</span>
               <span id="uniqSummaryBadge" class="badge badge-accent">Мягкая</span>
-            </div>
-
-            <div class="chip-group chip-group-4" id="uniqPresetGroup">
-              <button type="button" class="chip-btn" data-preset="off">Выкл</button>
-              <button type="button" class="chip-btn active" data-preset="soft">Мягкая</button>
-              <button type="button" class="chip-btn" data-preset="strong">Сильная</button>
-              <button type="button" class="chip-btn" data-preset="custom">Своя</button>
-            </div>
-
-            <div id="uniqDetailsBox" class="sub-panel">
-              <div class="uniq-checks">
-                <label class="uniq-check"><input type="checkbox" id="uniqColor" checked /><span>Цветокоррекция</span></label>
-                <label class="uniq-check"><input type="checkbox" id="uniqZoom" checked /><span>Зум-кроп (+6%)</span></label>
-                <label class="uniq-check"><input type="checkbox" id="uniqKenBurns" /><span>Динамичный зум</span></label>
-                <label class="uniq-check"><input type="checkbox" id="uniqFlip" /><span>Зеркало (Flip)</span></label>
-                <label class="uniq-check"><input type="checkbox" id="uniqPitch" checked /><span>Звук (Pitch/EQ)</span></label>
-                <label class="uniq-check"><input type="checkbox" id="uniqProgress" checked /><span>Полоса прогресса</span></label>
-                <label class="uniq-check"><input type="checkbox" id="uniqBanner" /><span>Хук-баннер (3с)</span></label>
-                <label class="uniq-check" title="Синтез Whoosh/Pop SFX + 150 мс микро-зум на склейках"><input type="checkbox" id="uniqSfx" checked /><span>SFX + микро-зум</span></label>
-                <label class="uniq-check" title="Плавный бесшовный стык конца видео с началом для пересмотров"><input type="checkbox" id="uniqLoop" /><span>Бесшовная петля</span></label>
-                <label class="uniq-check"><input type="checkbox" id="uniqMeta" checked /><span>Очистка метаданных</span></label>
+            </summary>
+            <div class="studio-accordion-body">
+              <div class="chip-group chip-group-4" id="uniqPresetGroup">
+                <button type="button" class="chip-btn" data-preset="off">Выкл</button>
+                <button type="button" class="chip-btn active" data-preset="soft">Мягкая</button>
+                <button type="button" class="chip-btn" data-preset="strong">Сильная</button>
+                <button type="button" class="chip-btn" data-preset="custom">Своя</button>
               </div>
-              <div id="hookBannerDurRow" class="speed-row hidden">
-                <span class="mini-label">Длительность хук-баннера</span>
-                <div class="chip-group" id="uniqHookDurGroup">
-                  <button type="button" class="chip-btn active" data-hdur="3">Анимация 3 сек</button>
-                  <button type="button" class="chip-btn" data-hdur="60">Весь ролик</button>
+
+              <div id="uniqDetailsBox" class="sub-panel">
+                <div class="uniq-checks">
+                  <label class="uniq-check"><input type="checkbox" id="uniqColor" checked /><span>Цветокоррекция</span></label>
+                  <label class="uniq-check"><input type="checkbox" id="uniqZoom" checked /><span>Зум-кроп (+6%)</span></label>
+                  <label class="uniq-check"><input type="checkbox" id="uniqKenBurns" /><span>Динамичный зум</span></label>
+                  <label class="uniq-check"><input type="checkbox" id="uniqFlip" /><span>Зеркало (Flip)</span></label>
+                  <label class="uniq-check"><input type="checkbox" id="uniqPitch" checked /><span>Звук (Pitch/EQ)</span></label>
+                  <label class="uniq-check"><input type="checkbox" id="uniqProgress" checked /><span>Полоса прогресса</span></label>
+                  <label class="uniq-check"><input type="checkbox" id="uniqBanner" /><span>Хук-баннер (3с)</span></label>
+                  <label class="uniq-check" title="Синтез Whoosh/Pop SFX + 150 мс микро-зум на склейках"><input type="checkbox" id="uniqSfx" checked /><span>SFX + микро-зум</span></label>
+                  <label class="uniq-check" title="Плавный бесшовный стык конца видео с началом для пересмотров"><input type="checkbox" id="uniqLoop" /><span>Бесшовная петля</span></label>
+                  <label class="uniq-check"><input type="checkbox" id="uniqMeta" checked /><span>Очистка метаданных</span></label>
+                </div>
+                <div id="hookBannerDurRow" class="speed-row hidden">
+                  <span class="mini-label">Длительность хук-баннера</span>
+                  <div class="chip-group" id="uniqHookDurGroup">
+                    <button type="button" class="chip-btn active" data-hdur="3">Анимация 3 сек</button>
+                    <button type="button" class="chip-btn" data-hdur="60">Весь ролик</button>
+                  </div>
+                </div>
+                <div class="speed-row">
+                  <span class="mini-label">Темп видео</span>
+                  <div class="chip-group" id="uniqSpeedGroup">
+                    <button type="button" class="chip-btn" data-speed="1.0">1.00×</button>
+                    <button type="button" class="chip-btn active" data-speed="1.04">1.04×</button>
+                    <button type="button" class="chip-btn" data-speed="1.08">1.08×</button>
+                    <button type="button" class="chip-btn" data-speed="1.12">1.12×</button>
+                  </div>
                 </div>
               </div>
-              <div class="speed-row">
-                <span class="mini-label">Темп видео</span>
-                <div class="chip-group" id="uniqSpeedGroup">
-                  <button type="button" class="chip-btn" data-speed="1.0">1.00×</button>
-                  <button type="button" class="chip-btn active" data-speed="1.04">1.04×</button>
-                  <button type="button" class="chip-btn" data-speed="1.08">1.08×</button>
-                  <button type="button" class="chip-btn" data-speed="1.12">1.12×</button>
-                </div>
-              </div>
             </div>
-          </div>
+          </details>
 
           <!-- Satisfying Physics Split-Screen (9:16 Retention) -->
-          <div class="setting-group" id="satisfyingGroup">
-            <div class="setting-label-row">
-              <span class="setting-label">🎮 Удерживающая физика снизу (9:16)</span>
+          <details class="studio-accordion" id="satisfyingGroup" open>
+            <summary class="studio-accordion-summary">
+              <span>🎮 Залипательная физика снизу (9:16)</span>
               <span id="satSummaryBadge" class="badge">Выкл</span>
-            </div>
+            </summary>
+            <div class="studio-accordion-body">
+              <div class="sat-chips-grid" id="satisfyingModeGroup">
+                <button type="button" class="chip-btn active" data-sat="off" title="Обычный вертикальный ролик без нижней анимации">Выкл</button>
+                <button type="button" class="chip-btn" data-sat="random" title="Случайная из 9 физических анимаций на каждый шортс">🎲 Случайная</button>
+                <button type="button" class="chip-btn" data-sat="rings" title="Побег из колец: 9–14 вращающихся колец, прорезь, рассыпание и ноты">1. Кольца</button>
+                <button type="button" class="chip-btn" data-sat="multiply" title="Размножение: вылетевший через прорезь шарик взрывается и рождает два новых">2. Размнож.</button>
+                <button type="button" class="chip-btn" data-sat="gap" title="Попади в просвет: узкие прорези, уровни, очки +N и расширение при промахе">3. Просвет</button>
+                <button type="button" class="chip-btn" data-sat="grow" title="Растущий шар: каждый отскок +4.5% к радиусу до взрыва на 160 частиц">4. Рост</button>
+                <button type="button" class="chip-btn" data-sat="traps" title="Ловушки-размножители: две перекрывающиеся дуги делят зажатые шары надвое">5. Ловушки</button>
+                <button type="button" class="chip-btn" data-sat="spikes" title="Шахта с шипами: зигзаг-пила, воронка к зелёному выходу и размножение">6. Шипы</button>
+                <button type="button" class="chip-btn" data-sat="race" title="Гонка шариков: 4 крупных шара x1–x4 бьются о 3 дуги, борьба за лидерство">7. Гонка</button>
+                <button type="button" class="chip-btn" data-sat="plinko" title="Плинко: треугольник штырьков и растущие столбцы гистограммы снизу">8. Плинко</button>
+                <button type="button" class="chip-btn" data-sat="battle" title="Битва цветов: два шара захватывают клетки поля, переворачивая цвет врага">9. Битва</button>
+              </div>
 
-            <div class="sat-chips-grid" id="satisfyingModeGroup">
-              <button type="button" class="chip-btn active" data-sat="off" title="Обычный вертикальный ролик без нижней анимации">Выкл</button>
-              <button type="button" class="chip-btn" data-sat="random" title="Случайная из 9 физических анимаций на каждый шортс">🎲 Случайная</button>
-              <button type="button" class="chip-btn" data-sat="rings" title="Побег из колец: 9–14 вращающихся колец, прорезь, рассыпание и ноты">1. Кольца</button>
-              <button type="button" class="chip-btn" data-sat="multiply" title="Размножение: вылетевший через прорезь шарик взрывается и рождает два новых">2. Размнож.</button>
-              <button type="button" class="chip-btn" data-sat="gap" title="Попади в просвет: узкие прорези, уровни, очки +N и расширение при промахе">3. Просвет</button>
-              <button type="button" class="chip-btn" data-sat="grow" title="Растущий шар: каждый отскок +4.5% к радиусу до взрыва на 160 частиц">4. Рост</button>
-              <button type="button" class="chip-btn" data-sat="traps" title="Ловушки-размножители: две перекрывающиеся дуги делят зажатые шары надвое">5. Ловушки</button>
-              <button type="button" class="chip-btn" data-sat="spikes" title="Шахта с шипами: зигзаг-пила, воронка к зелёному выходу и размножение">6. Шипы</button>
-              <button type="button" class="chip-btn" data-sat="race" title="Гонка шариков: 4 крупных шара x1–x4 бьются о 3 дуги, борьба за лидерство">7. Гонка</button>
-              <button type="button" class="chip-btn" data-sat="plinko" title="Плинко: треугольник штырьков и растущие столбцы гистограммы снизу">8. Плинко</button>
-              <button type="button" class="chip-btn" data-sat="battle" title="Битва цветов: два шара захватывают клетки поля, переворачивая цвет врага">9. Битва</button>
-            </div>
-
-            <div id="satisfyingExtraBox" class="sub-panel hidden">
-              <div id="satModeHint" class="sat-mode-hint"></div>
-              <div class="sub-panel-row">
-                <span class="mini-label">Пропорции сплит-экрана (Видео / Физика)</span>
-                <div class="chip-group" id="satisfyingSplitGroup">
-                  <button type="button" class="chip-btn active" data-split="50_50">50 / 50</button>
-                  <button type="button" class="chip-btn" data-split="58_42">58 / 42 (больше видео)</button>
+              <div id="satisfyingExtraBox" class="sub-panel hidden">
+                <div id="satModeHint" class="sat-mode-hint"></div>
+                <div class="sub-panel-row">
+                  <span class="mini-label">Пропорции (Видео / Физика)</span>
+                  <div class="chip-group" id="satisfyingSplitGroup">
+                    <button type="button" class="chip-btn active" data-split="50_50">50 / 50</button>
+                    <button type="button" class="chip-btn" data-split="58_42">58 / 42 (больше видео)</button>
+                  </div>
                 </div>
-              </div>
-              <label class="uniq-check">
-                <input type="checkbox" id="satisfyingAudioCheck" checked />
-                <span>Синтез музыкальных нот и звуков отскоков</span>
-              </label>
-              <label class="slider-row" id="satisfyingAudioVolRow">
-                <span>Громкость звуков физики: <strong id="satisfyingAudioReadout">-18 дБ</strong></span>
-                <input id="satisfyingAudioSlider" type="range" min="-32" max="-8" step="1" value="-18" />
-              </label>
-              <div class="sat-tip-row">
-                <small>Совет: субтитры «По центру» ложатся точно на границу между видео и физикой.</small>
-              </div>
-            </div>
-          </div>
-
-          <!-- Auto Jump-Cut Silence Removal -->
-          <div class="setting-group">
-            <label class="toggle-row" for="removeSilenceToggle">
-              <div>
-                <strong>✂️ Автовырезание пауз (Jump-Cut)</strong>
-                <small>Убирает тишину внутри речи с сохранением синхронизации субтитров</small>
-              </div>
-              <input id="removeSilenceToggle" type="checkbox" />
-              <span class="toggle-switch"></span>
-            </label>
-            <div id="silenceOptionsBox" class="sub-panel hidden">
-              <span class="mini-label">Агрессивность вырезания пауз</span>
-              <div class="chip-group" id="silencePresetGroup">
-                <button type="button" class="chip-btn" data-sec="0.75" data-db="-35">Мягко (0.75с)</button>
-                <button type="button" class="chip-btn active" data-sec="0.55" data-db="-32">Стандарт (0.55с)</button>
-                <button type="button" class="chip-btn" data-sec="0.35" data-db="-29">Динамично (0.35с)</button>
-              </div>
-            </div>
-          </div>
-
-          <!-- Audio: Background Music & -14 LUFS Loudness -->
-          <div class="setting-group">
-            <span class="setting-label">🎵 Фоновая музыка и громкость</span>
-            <div class="sub-panel sub-panel-flat">
-              <div class="asset-select-row">
-                <select id="musicFileSelect" class="compact-select">
-                  <option value="">Без фоновой музыки</option>
-                </select>
-                <input id="musicUploadInput" type="file" accept=".mp3,.wav,.m4a,.aac,.ogg,.flac,audio/*" class="hidden" />
-                <button id="uploadMusicBtn" type="button" class="btn btn-sm btn-secondary">+ MP3</button>
-                <button id="deleteMusicBtn" type="button" class="mini-btn danger hidden" title="Удалить выбранный трек">×</button>
-              </div>
-              <div id="musicControlsRow" class="music-controls hidden">
-                <label class="slider-row">
-                  <span>Громкость музыки: <strong id="musicVolReadout">-22 дБ</strong></span>
-                  <input id="musicVolumeSlider" type="range" min="-36" max="-10" step="1" value="-22" />
-                </label>
                 <label class="uniq-check">
-                  <input type="checkbox" id="musicDuckingCheck" checked />
-                  <span>Авто-приглушение музыки под голос (Ducking)</span>
+                  <input type="checkbox" id="satisfyingAudioCheck" checked />
+                  <span>Музыкальные ноты и звуки отскоков</span>
                 </label>
-              </div>
-              <label class="uniq-check">
-                <input type="checkbox" id="loudnormCheck" />
-                <span>Нормализация громкости -14 LUFS (стандарт Shorts)</span>
-              </label>
-            </div>
-          </div>
-
-          <!-- Branding: Channel Watermark (PNG) -->
-          <div class="setting-group">
-            <span class="setting-label">🏷️ Логотип канала (PNG)</span>
-            <div class="sub-panel sub-panel-flat">
-              <div class="asset-select-row">
-                <select id="watermarkFileSelect" class="compact-select">
-                  <option value="">Без логотипа</option>
-                </select>
-                <input id="watermarkUploadInput" type="file" accept=".png,.webp,image/png,image/webp" class="hidden" />
-                <button id="uploadWatermarkBtn" type="button" class="btn btn-sm btn-secondary">+ PNG</button>
-                <button id="deleteWatermarkBtn" type="button" class="mini-btn danger hidden" title="Удалить выбранный логотип">×</button>
-              </div>
-              <div id="watermarkControlsRow" class="watermark-controls hidden">
-                <div class="chip-group chip-group-4" id="watermarkPosGroup">
-                  <button type="button" class="chip-btn" data-pos="top_left">↖ Верх-Л</button>
-                  <button type="button" class="chip-btn active" data-pos="top_right">↗ Верх-П</button>
-                  <button type="button" class="chip-btn" data-pos="bottom_left">↙ Низ-Л</button>
-                  <button type="button" class="chip-btn" data-pos="bottom_right">↘ Низ-П</button>
+                <label class="slider-row" id="satisfyingAudioVolRow">
+                  <span>Громкость звуков физики: <strong id="satisfyingAudioReadout">-18 дБ</strong></span>
+                  <input id="satisfyingAudioSlider" type="range" min="-32" max="-8" step="1" value="-18" />
+                </label>
+                <div class="sat-tip-row">
+                  <small>Совет: субтитры «По центру» ложатся точно на границу между видео и физикой.</small>
                 </div>
-                <label class="slider-row">
-                  <span>Прозрачность: <strong id="wmOpacityReadout">75%</strong></span>
-                  <input id="wmOpacitySlider" type="range" min="20" max="100" step="5" value="75" />
-                </label>
               </div>
             </div>
-          </div>
+          </details>
 
-          <!-- Pipeline Speed & Quality Options -->
-          <div class="setting-group">
-            <div class="pipeline-checks">
-              <label class="uniq-check" title="Для длинных видео скачивает только нужные отрезки вместо всего файла">
-                <input type="checkbox" id="partialDownloadCheck" checked />
-                <span>Быстрая загрузка отрезков</span>
-              </label>
-              <label class="uniq-check" title="Микро-фейд звука на склейках убирает щелчки между фрагментами">
-                <input type="checkbox" id="audioCrossfadeCheck" checked />
-                <span>Плавные стыки звука</span>
-              </label>
-              <label class="uniq-check" title="Использовать GPU (NVENC/QSV/AMF), если доступен">
-                <input type="checkbox" id="gpuAutoCheck" checked />
-                <span id="gpuCheckLabel">GPU-ускорение (Авто)</span>
-              </label>
+          <!-- Audio, Silence, Music, Logo & Tech -->
+          <details class="studio-accordion">
+            <summary class="studio-accordion-summary">
+              <span>🎵 Звук, музыка, паузы и логотип</span>
+              <span class="badge">Дополнительно</span>
+            </summary>
+            <div class="studio-accordion-body">
+              <div class="setting-group">
+                <label class="toggle-row" for="removeSilenceToggle">
+                  <div>
+                    <strong>✂️ Вырезать паузы тишины (Jump-Cut)</strong>
+                    <small>Ускоряет речь без рассинхрона субтитров</small>
+                  </div>
+                  <input id="removeSilenceToggle" type="checkbox" />
+                  <span class="toggle-switch"></span>
+                </label>
+                <div id="silenceOptionsBox" class="sub-panel hidden">
+                  <span class="mini-label">Насколько жёстко резать паузы</span>
+                  <div class="chip-group" id="silencePresetGroup">
+                    <button type="button" class="chip-btn" data-sec="0.75" data-db="-35">Мягко (0.75с)</button>
+                    <button type="button" class="chip-btn active" data-sec="0.55" data-db="-32">Стандарт (0.55с)</button>
+                    <button type="button" class="chip-btn" data-sec="0.35" data-db="-29">Быстро (0.35с)</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <span class="setting-label">🎵 Фоновая музыка и громкость</span>
+                <div class="sub-panel sub-panel-flat">
+                  <div class="asset-select-row">
+                    <select id="musicFileSelect" class="compact-select">
+                      <option value="">Без фоновой музыки</option>
+                    </select>
+                    <input id="musicUploadInput" type="file" accept=".mp3,.wav,.m4a,.aac,.ogg,.flac,audio/*" class="hidden" />
+                    <button id="uploadMusicBtn" type="button" class="btn btn-sm btn-secondary">+ MP3</button>
+                    <button id="deleteMusicBtn" type="button" class="mini-btn danger hidden" title="Удалить выбранный трек">×</button>
+                  </div>
+                  <div id="musicControlsRow" class="music-controls hidden">
+                    <label class="slider-row">
+                      <span>Громкость музыки: <strong id="musicVolReadout">-22 дБ</strong></span>
+                      <input id="musicVolumeSlider" type="range" min="-36" max="-10" step="1" value="-22" />
+                    </label>
+                    <label class="uniq-check">
+                      <input type="checkbox" id="musicDuckingCheck" checked />
+                      <span>Приглушать музыку под голос</span>
+                    </label>
+                  </div>
+                  <label class="uniq-check">
+                    <input type="checkbox" id="loudnormCheck" />
+                    <span>Выровнять громкость (-14 LUFS для Shorts)</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <span class="setting-label">🏷️ Логотип канала (PNG)</span>
+                <div class="sub-panel sub-panel-flat">
+                  <div class="asset-select-row">
+                    <select id="watermarkFileSelect" class="compact-select">
+                      <option value="">Без логотипа</option>
+                    </select>
+                    <input id="watermarkUploadInput" type="file" accept=".png,.webp,image/png,image/webp" class="hidden" />
+                    <button id="uploadWatermarkBtn" type="button" class="btn btn-sm btn-secondary">+ PNG</button>
+                    <button id="deleteWatermarkBtn" type="button" class="mini-btn danger hidden" title="Удалить выбранный логотип">×</button>
+                  </div>
+                  <div id="watermarkControlsRow" class="watermark-controls hidden">
+                    <div class="chip-group chip-group-4" id="watermarkPosGroup">
+                      <button type="button" class="chip-btn" data-pos="top_left">↖ Верх-Л</button>
+                      <button type="button" class="chip-btn active" data-pos="top_right">↗ Верх-П</button>
+                      <button type="button" class="chip-btn" data-pos="bottom_left">↙ Низ-Л</button>
+                      <button type="button" class="chip-btn" data-pos="bottom_right">↘ Низ-П</button>
+                    </div>
+                    <label class="slider-row">
+                      <span>Прозрачность: <strong id="wmOpacityReadout">75%</strong></span>
+                      <input id="wmOpacitySlider" type="range" min="20" max="100" step="5" value="75" />
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <div class="pipeline-checks">
+                  <label class="uniq-check" title="Для длинных видео скачивает только нужные отрезки">
+                    <input type="checkbox" id="partialDownloadCheck" checked />
+                    <span>Быстрая загрузка</span>
+                  </label>
+                  <label class="uniq-check" title="Убирает щелчки звука между склейками">
+                    <input type="checkbox" id="audioCrossfadeCheck" checked />
+                    <span>Плавные стыки звука</span>
+                  </label>
+                  <label class="uniq-check" title="Использовать видеокарту для ускорения рендера">
+                    <input type="checkbox" id="gpuAutoCheck" checked />
+                    <span id="gpuCheckLabel">Ускорение GPU (Авто)</span>
+                  </label>
+                </div>
+              </div>
             </div>
-          </div>
+          </details>
 
           <div class="render-actions-stack">
             <button id="renderBtn" type="button" class="btn btn-primary btn-full btn-lg">
@@ -1048,6 +1096,7 @@
     </div>
   </div>
 
-  <script src="/app.js?v=2.7"></script>
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+  <script src="/app.js?v=2.8"></script>
 </body>
 </html>
