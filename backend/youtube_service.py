@@ -587,6 +587,24 @@ _VIDEO_FORMAT_SELECTOR = (
 _DIRECT_FFMPEG_PROTOCOLS = {"http", "https", "m3u8", "m3u8_native"}
 
 
+def _find_cached_full_media(cache_dir: Path, safe_id: str, ffmpeg_exe: str) -> Optional[Path]:
+    """Locate a valid cached full video (.mp4/.mkv/.webm); auto-delete corrupted files."""
+    for ext in (".mp4", ".mkv", ".webm"):
+        cand = cache_dir / f"{safe_id}{ext}"
+        if cand.exists() and cand.stat().st_size > 100_000:
+            if _probe_media_duration(ffmpeg_exe, cand) is not None:
+                try:
+                    cand.touch()
+                except OSError:
+                    pass
+                return cand
+            try:
+                cand.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return None
+
+
 def download_video_cached(
     url: str,
     video_id: str,
@@ -605,20 +623,11 @@ def download_video_cached(
     with lock:
         prune_cache(cache_dir, keep_paths={target_mp4})
         ffmpeg_exe = get_ffmpeg_exe()
-        if target_mp4.exists() and target_mp4.stat().st_size > 100_000:
-            if _probe_media_duration(ffmpeg_exe, target_mp4) is not None:
-                try:
-                    target_mp4.touch()
-                except OSError:
-                    pass
-                if progress_cb:
-                    progress_cb(45, "Видео найдено в локальном кэше...")
-                return target_mp4
-            # Corrupted or truncated cached file — remove and re-download cleanly
-            try:
-                target_mp4.unlink(missing_ok=True)
-            except OSError:
-                pass
+        cached = _find_cached_full_media(cache_dir, safe_id, ffmpeg_exe)
+        if cached is not None:
+            if progress_cb:
+                progress_cb(45, "Видео найдено в локальном кэше...")
+            return cached
 
         outtmpl = str(cache_dir / f"{safe_id}.%(ext)s")
 
@@ -968,20 +977,12 @@ def download_clips_media(
     safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", video_id)
     full_mp4 = cache_dir / f"{safe_id}.mp4"
 
-    # Reuse full cache immediately if already downloaded and valid
-    if full_mp4.exists() and full_mp4.stat().st_size > 100_000:
-        if _probe_media_duration(get_ffmpeg_exe(), full_mp4) is not None:
-            try:
-                full_mp4.touch()
-            except OSError:
-                pass
-            if progress_cb:
-                progress_cb(45, "Видео найдено в локальном кэше...")
-            return [(full_mp4, float(c.start), float(c.end)) for c in clips]
-        try:
-            full_mp4.unlink(missing_ok=True)
-        except OSError:
-            pass
+    # Reuse full cache immediately if already downloaded and valid (.mp4/.mkv/.webm)
+    cached_full = _find_cached_full_media(cache_dir, safe_id, get_ffmpeg_exe())
+    if cached_full is not None:
+        if progress_cb:
+            progress_cb(45, "Видео найдено в локальном кэше...")
+        return [(cached_full, float(c.start), float(c.end)) for c in clips]
 
     total_clips_dur = sum(max(0.0, float(c.end) - float(c.start)) for c in clips)
     should_partial = (

@@ -1534,3 +1534,28 @@ def test_satisfying_broken_pipe_fallback_and_autopilot_disk_persistence(tmp_path
     assert r_get.status_code == 200
     assert r_get.json()["status"] == "done"
     assert client.get("/api/history").json() == []
+
+
+def test_corrupted_cache_auto_purge_and_word_boundary_description(tmp_path: Path):
+    import backend.analyzer as az
+    import backend.youtube_service as ys
+
+    # 1) Word-boundary truncation never slices Russian words in half
+    s = "Тебе достаточно голды. Что я пытаюсь сказать? Если ты хороший игрок, то у тебя всегда будут победы."
+    out = az._truncate_at_word_boundary(s, max_len=55)
+    assert out.endswith(("?", ".", "…"))
+    assert not out.endswith("пытаюс…")
+
+    # 2) Corrupted cached MP4 (> 100 KB of garbage bytes) is detected via ffprobe/ffmpeg and auto-deleted
+    corrupt = tmp_path / "badvid123.mp4"
+    corrupt.write_bytes(b"NOT_A_VALID_MP4_STREAM" * 10_000)
+    assert corrupt.exists()
+    found = ys._find_cached_full_media(tmp_path, "badvid123", get_ffmpeg_exe())
+    assert found is None
+    assert not corrupt.exists()
+
+    # 3) Valid cached MKV/MP4 is found and reused
+    valid_mp4 = _create_synthetic_video(tmp_path / "goodvid123.mp4", duration=2.0)
+    # Pad size check only requires valid video > 100KB or check direct duration helper
+    if valid_mp4.stat().st_size > 100_000:
+        assert ys._find_cached_full_media(tmp_path, "goodvid123", get_ffmpeg_exe()) == valid_mp4

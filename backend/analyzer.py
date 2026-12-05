@@ -599,6 +599,21 @@ def _extract_interaction_text(body: dict) -> str:
     return ""
 
 
+def _truncate_at_word_boundary(text: str, max_len: int = 175) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if len(cleaned) <= max_len:
+        return cleaned
+    cut = cleaned[:max_len]
+    # Prefer cutting at last sentence punctuation or whitespace so we never slice mid-word
+    m_sent = max(cut.rfind("."), cut.rfind("!"), cut.rfind("?"))
+    if m_sent >= int(max_len * 0.55):
+        return cut[: m_sent + 1].strip()
+    sp = cut.rfind(" ")
+    if sp >= int(max_len * 0.5):
+        cut = cut[:sp]
+    return cut.rstrip(" ,;:-—") + "…"
+
+
 def _build_local_publishing_pack(
     short_title: str,
     video: VideoMeta,
@@ -606,7 +621,8 @@ def _build_local_publishing_pack(
     niche_preset: str = "general",
 ) -> tuple[str, list[str], str]:
     excerpt_hint = next((c.excerpt for c in clips if c.excerpt), "")
-    desc = f"{short_title}\n\n{excerpt_hint[:160]}" if excerpt_hint else f"{short_title} — лучшие моменты из «{video.title}»."
+    snippet = _truncate_at_word_boundary(excerpt_hint, 175)
+    desc = f"{short_title}\n\n{snippet}" if snippet else f"{short_title} — лучшие моменты из «{video.title}»."
 
     niche_tags = {
         "podcast": ["#подкаст", "#интервью", "#инсайты"],

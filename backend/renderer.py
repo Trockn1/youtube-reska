@@ -41,7 +41,7 @@ def detect_best_video_encoder(ffmpeg_exe: Optional[str] = None) -> tuple[str, li
 
         exe = ffmpeg_exe or get_ffmpeg_exe()
         candidates: list[tuple[str, list[str]]] = [
-            ("h264_nvenc", ["-c:v", "h264_nvenc", "-preset", "p2", "-cq", "23", "-pix_fmt", "yuv420p"]),
+            ("h264_nvenc", ["-c:v", "h264_nvenc", "-preset", "p3", "-cq", "21", "-pix_fmt", "yuv420p"]),
             ("h264_qsv", ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23", "-pix_fmt", "yuv420p"]),
             (
                 "h264_amf",
@@ -668,9 +668,10 @@ def _pick_best_cover_timestamp(video_path: Path, duration: float) -> float:
         return fallback
 
     try:
+        min_t = 3.5 if duration > 8.0 else 0.25
         sample_times = [
-            round(min(max(0.2, duration * frac), max(0.2, duration - 0.25)), 2)
-            for frac in (0.15, 0.35, 0.58)
+            round(min(max(min_t, duration * frac), max(min_t, duration - 0.3)), 2)
+            for frac in (0.22, 0.44, 0.68)
         ]
         best_t = fallback
         best_score = -1.0
@@ -719,7 +720,7 @@ def generate_cover_image(
     accent_ass = hex_to_ass_color(subtitle_accent_color, fallback="&H0000E5FF")
     font_size = 96 if aspect_ratio == "9:16" else 84
     margin_lr = 76 if aspect_ratio == "9:16" else 120
-    margin_v = 260 if aspect_ratio == "9:16" else 120
+    margin_v = 145 if aspect_ratio == "9:16" else 110
 
     # Format title: highlight first 2 words in accent color, wrap cleanly into 2-3 punchy lines
     raw_words = (title or "ЛУЧШИЙ МОМЕНТ").strip().upper().split()[:9]
@@ -762,7 +763,7 @@ Dialogue: 0,0:00:00.00,0:00:05.00,CoverTitle,,0,0,0,,{cover_text}
             f"scale={play_x}:{play_y}:force_original_aspect_ratio=increase,"
             f"crop={play_x}:{play_y},"
             "eq=contrast=1.08:saturation=1.16,"
-            f"drawbox=x=0:y={int(play_y * 0.56)}:w={play_x}:h={int(play_y * 0.44)}:color=black@0.48:t=fill,"
+            f"drawbox=x=0:y={int(play_y * 0.72)}:w={play_x}:h={int(play_y * 0.28)}:color=black@0.58:t=fill,"
             f"ass='{esc_ass}'"
         )
         cmd = [
@@ -1077,10 +1078,10 @@ def render_short_video(
                 filter_parts.append(
                     f"[{idx}:v]fps=30,setpts=PTS-STARTPTS,"
                     f"scale={vid_w}:{vid_h}:force_original_aspect_ratio=increase,"
-                    f"crop={vid_w}:{vid_h}:x='(iw-ow)/2':y='clip(0.38*ih-oh/2,0,ih-oh)',setsar=1[{clip_out_lbl}]"
+                    f"crop={vid_w}:{vid_h}:x='(iw-ow)/2':y='clip(0.38*ih-oh/2,0,ih-oh)',setsar=1,format=yuv420p[{clip_out_lbl}]"
                 )
             else:
-                filter_parts.append(f"[{idx}:v]fps=30,setpts=PTS-STARTPTS[{clip_out_lbl}]")
+                filter_parts.append(f"[{idx}:v]fps=30,setpts=PTS-STARTPTS,setsar=1,format=yuv420p[{clip_out_lbl}]")
 
             if do_cut_punch:
                 # 150ms (5-frame) studio micro-zoom punch (1.065x -> 1.00x) with 0ms subtitle drift
@@ -1188,7 +1189,7 @@ def render_short_video(
         # 2a) Seamless Loop mode: wrap last 0.35s smoothly into opening 0.35s so end==start on replay
         if use_seamless_loop:
             filter_parts.append(
-                f"[{cur_v}]fps=30,format=yuv420p,setsar=1,split=3[lp_tail][lp_head][lp_body];"
+                f"[{cur_v}]fps=30,format=yuv420p,setsar=1,tpad=stop_mode=clone:stop_duration=0.45,split=3[lp_tail][lp_head][lp_body];"
                 f"[lp_tail]trim=start={output_duration:.3f}:duration={loop_fade:.3f},setpts=PTS-STARTPTS[lpt];"
                 f"[lp_head]trim=start=0:duration={loop_fade:.3f},setpts=PTS-STARTPTS[lph];"
                 f"[lp_body]trim=start={loop_fade:.3f}:end={output_duration:.3f},setpts=PTS-STARTPTS[lpb];"

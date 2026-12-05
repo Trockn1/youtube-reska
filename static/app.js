@@ -1653,11 +1653,23 @@
 
   function pollWhisperJob(jobId) {
     if (state.whisperPollTimer) clearInterval(state.whisperPollTimer);
+    let netFails = 0;
 
     const check = async () => {
       try {
         const resp = await fetch(`/api/transcribe/${jobId}`);
-        if (!resp.ok) throw new Error("Не удалось получить статус Whisper.");
+        if (!resp.ok) {
+          if (resp.status === 404 || resp.status >= 500) {
+            clearInterval(state.whisperPollTimer);
+            state.whisperPollTimer = null;
+            els.runWhisperBtn.disabled = false;
+            els.quickWhisperBtn.disabled = false;
+            els.whisperProgressBox.classList.add("hidden");
+            showError(els.whisperError, resp.status === 404 ? "Сессия Whisper прервана (перезапуск сервера). Повторите запуск." : `Ошибка Whisper (HTTP ${resp.status}).`);
+          }
+          return;
+        }
+        netFails = 0;
         const job = await resp.json();
 
         els.whisperStageText.textContent = job.stage || "Распознавание...";
@@ -1702,11 +1714,15 @@
           showError(els.whisperError, job.error || "Ошибка Whisper.");
         }
       } catch (err) {
-        clearInterval(state.whisperPollTimer);
-        state.whisperPollTimer = null;
-        els.runWhisperBtn.disabled = false;
-        els.quickWhisperBtn.disabled = false;
-        showError(els.whisperError, err.message);
+        netFails++;
+        if (netFails >= 4) {
+          clearInterval(state.whisperPollTimer);
+          state.whisperPollTimer = null;
+          els.runWhisperBtn.disabled = false;
+          els.quickWhisperBtn.disabled = false;
+          els.whisperProgressBox.classList.add("hidden");
+          showError(els.whisperError, "Потеряна связь с сервером ClipPulse во время распознавания речи.");
+        }
       }
     };
 
@@ -2502,6 +2518,7 @@
     } catch (err) {
       showError(els.analyzeError, err.message || "Ошибка при обращении к серверу.");
     } finally {
+      state.isAutopilotSubmitting = false;
       els.analyzeBtn.disabled = false;
       els.analyzeSpinner.classList.add("hidden");
       syncAnalyzeBtnLabel();
@@ -3129,11 +3146,23 @@
   function pollJob(jobId) {
     if (state.pollTimer) clearInterval(state.pollTimer);
     try { sessionStorage.setItem(SESSION_ACTIVE_JOB, jobId); } catch (_) {}
+    let netFails = 0;
 
     const check = async () => {
       try {
         const resp = await fetch(`/api/jobs/${jobId}`);
-        if (!resp.ok) throw new Error("Не удалось получить статус задачи.");
+        if (!resp.ok) {
+          if (resp.status === 404 || resp.status >= 500) {
+            clearInterval(state.pollTimer);
+            state.pollTimer = null;
+            try { sessionStorage.removeItem(SESSION_ACTIVE_JOB); } catch (_) {}
+            els.renderProgressBox.classList.add("hidden");
+            showError(els.renderError, resp.status === 404 ? "Задача прервана (перезапуск сервера). Нажмите «Собрать видео» ещё раз." : `Ошибка сервера (HTTP ${resp.status}).`);
+            updateDurationMeter();
+          }
+          return;
+        }
+        netFails = 0;
         const job = await resp.json();
 
         els.renderProgressBox.classList.remove("hidden");
@@ -3157,12 +3186,16 @@
           showError(els.renderError, job.error || "Ошибка при сборке видео.");
           updateDurationMeter();
         }
-      } catch (err) {
-        clearInterval(state.pollTimer);
-        state.pollTimer = null;
-        try { sessionStorage.removeItem(SESSION_ACTIVE_JOB); } catch (_) {}
-        showError(els.renderError, err.message);
-        updateDurationMeter();
+      } catch (_) {
+        netFails++;
+        if (netFails >= 4) {
+          clearInterval(state.pollTimer);
+          state.pollTimer = null;
+          try { sessionStorage.removeItem(SESSION_ACTIVE_JOB); } catch (_) {}
+          els.renderProgressBox.classList.add("hidden");
+          showError(els.renderError, "Потеряна связь с локальным сервером ClipPulse. Проверьте, запущен ли сервер.");
+          updateDurationMeter();
+        }
       }
     };
 
@@ -3936,6 +3969,7 @@
     } catch (err) {
       showError(els.analyzeError, err.message);
     } finally {
+      state.isAutopilotSubmitting = false;
       els.analyzeBtn.disabled = false;
       els.analyzeSpinner.classList.add("hidden");
       syncAnalyzeBtnLabel();
@@ -4101,7 +4135,9 @@
   }
 
   async function startAutopilotRun() {
+    if (state.isAutopilotSubmitting) return;
     showError(els.autopilotError, "");
+    showError(els.analyzeError, "");
     const count = parseInt(els.shortsCount.value, 10) || 3;
     const dur = parseInt(els.targetDuration.value, 10) || 45;
 
@@ -4118,6 +4154,11 @@
       }
     }
 
+    state.isAutopilotSubmitting = true;
+    if (state.autopilotPollTimer) {
+      clearInterval(state.autopilotPollTimer);
+      state.autopilotPollTimer = null;
+    }
     els.analyzeBtn.disabled = true;
     els.analyzeSpinner.classList.remove("hidden");
     els.analyzeBtn.querySelector(".btn-label").textContent = "Запускаем автопилот...";
@@ -4175,6 +4216,7 @@
     } catch (err) {
       showError(els.analyzeError, err.message || "Ошибка автопилота.");
     } finally {
+      state.isAutopilotSubmitting = false;
       els.analyzeBtn.disabled = false;
       els.analyzeSpinner.classList.add("hidden");
       syncAnalyzeBtnLabel();

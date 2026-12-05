@@ -955,6 +955,15 @@ def _run_render_pipeline(
             )
 
 
+def _prune_finished_store(store: dict, max_items: int = 150) -> None:
+    if len(store) <= max_items:
+        return
+    removable = [k for k, v in store.items() if getattr(v, "status", "") in ("done", "error")]
+    excess = len(store) - max_items
+    for k in removable[:excess]:
+        store.pop(k, None)
+
+
 def _enqueue_render_job(
     req: RenderRequest,
     batch_id: str | None = None,
@@ -1021,6 +1030,7 @@ def _enqueue_render_job(
     )
     with JOBS_LOCK:
         JOBS[job_id] = job
+        _prune_finished_store(JOBS, max_items=150)
 
     worker = threading.Thread(
         target=_run_render_pipeline,
@@ -2023,6 +2033,7 @@ def api_start_autopilot(req: AutopilotRequest) -> AutopilotRun:
     )
     with AUTOPILOT_LOCK:
         AUTOPILOT_RUNS[run_id] = run
+        _prune_finished_store(AUTOPILOT_RUNS, max_items=60)
 
     t = threading.Thread(target=_run_autopilot_pipeline, args=(run_id, req), daemon=True)
     t.start()
@@ -2076,6 +2087,7 @@ async def api_start_autopilot_upload(
     )
     with AUTOPILOT_LOCK:
         AUTOPILOT_RUNS[run_id] = run
+        _prune_finished_store(AUTOPILOT_RUNS, max_items=60)
 
     t = threading.Thread(
         target=_run_autopilot_pipeline,
