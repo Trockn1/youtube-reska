@@ -43,6 +43,8 @@
     audioCrossfade: true,
     livePreviewTimer: null,
     livePreviewWordIdx: 0,
+    satPreviewRaf: null,
+    satPreviewState: null,
     uniq: {
       enabled: true,
       preset: "soft",
@@ -55,6 +57,10 @@
       progress_bar: true,
       top_hook_banner: false,
       strip_metadata: true,
+      satisfying_bg: "off",
+      satisfying_split: "50_50",
+      satisfying_audio: true,
+      satisfying_audio_db: -18,
     },
     hasEnvGeminiKey: false,
     hasCookiesFile: false,
@@ -115,6 +121,21 @@
       strip_metadata: true,
     },
   };
+
+  const SAT_MODE_INFO = {
+    off: { short: "Выкл", hint: "" },
+    random: { short: "Случайная", hint: "Для каждого рендера случайным образом выбирается одна из 9 неоновых физических анимаций." },
+    rings: { short: "Кольца", hint: "9–14 вложенных вращающихся колец с прорезью: шарик пробивает кольца, меняет цвет и играет нарастающую гамму." },
+    multiply: { short: "Размножение", hint: "Круг с вращающейся прорезью: каждый вылетевший шарик взрывается искрами и создаёт 2 новых в центре (до 200)." },
+    gap: { short: "Просвет", hint: "Узкие прорези сужаются с каждым уровнем; промах чуть расширяет прорезь, пролёт даёт очки +N." },
+    grow: { short: "Растущий шар", hint: "Шар растёт на +4.5% с каждым отскоком и повышает тон нот, пока не лопнет взрывом из 160 частиц." },
+    traps: { short: "Ловушки", hint: "Две перекрывающиеся вращающиеся дуги-ловушки: зажатый внутри обеих шарик делится надвое." },
+    spikes: { short: "Шипы", hint: "Зигзаг-шахта с воронкой и зелёным выходом: вылетевший шар даёт зелёные искры и 2 новых сверху." },
+    race: { short: "Гонка x1–x4", hint: "Четыре крупных цветных шара x1, x2, x3, x4 бьются о три покачивающиеся дуги и соревнуются за лидерство." },
+    plinko: { short: "Плинко", hint: "Треугольник из 9–12 рядов штырьков: шарики падают вниз и строят живую гауссову гистограмму." },
+    battle: { short: "Битва цветов", hint: "Два шара без гравитации захватывают клетки арены, переворачивая цвет противника при каждом касании." },
+  };
+  const SAT_ALL_IDS = ["rings", "multiply", "gap", "grow", "traps", "spikes", "race", "plinko", "battle"];
 
   const $ = (id) => document.getElementById(id);
 
@@ -242,6 +263,8 @@
     liveSplitTop: $("liveSplitTop"),
     liveSplitBot: $("liveSplitBot"),
     liveMainImg: $("liveMainImg"),
+    liveSatPanel: $("liveSatPanel"),
+    liveSatCanvas: $("liveSatCanvas"),
     liveFaceGuide: $("liveFaceGuide"),
     liveProgressBar: $("liveProgressBar"),
     liveWatermarkImg: $("liveWatermarkImg"),
@@ -272,6 +295,16 @@
     uniqBanner: $("uniqBanner"),
     uniqMeta: $("uniqMeta"),
     uniqSpeedGroup: $("uniqSpeedGroup"),
+    satisfyingGroup: $("satisfyingGroup"),
+    satSummaryBadge: $("satSummaryBadge"),
+    satisfyingModeGroup: $("satisfyingModeGroup"),
+    satisfyingExtraBox: $("satisfyingExtraBox"),
+    satModeHint: $("satModeHint"),
+    satisfyingSplitGroup: $("satisfyingSplitGroup"),
+    satisfyingAudioCheck: $("satisfyingAudioCheck"),
+    satisfyingAudioVolRow: $("satisfyingAudioVolRow"),
+    satisfyingAudioSlider: $("satisfyingAudioSlider"),
+    satisfyingAudioReadout: $("satisfyingAudioReadout"),
     musicFileSelect: $("musicFileSelect"),
     musicUploadInput: $("musicUploadInput"),
     uploadMusicBtn: $("uploadMusicBtn"),
@@ -504,6 +537,7 @@
 
       els.aspectRatioGroup.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.value === state.aspectRatio));
       els.cropModeGroup.classList.toggle("hidden", state.aspectRatio !== "9:16");
+      els.satisfyingGroup.classList.toggle("hidden", state.aspectRatio !== "9:16");
       els.cropModeButtons.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.value === state.cropMode));
       els.burnSubtitlesToggle.checked = state.burnSubtitles;
       els.subtitleOptionsBox.classList.toggle("hidden", !state.burnSubtitles);
@@ -1710,19 +1744,33 @@
     canvas.classList.toggle("ratio-916-box", isVert);
     canvas.classList.toggle("ratio-169-box", !isVert);
 
+    const satMode = state.uniq.satisfying_bg || "off";
+    const hasSat = isVert && satMode !== "off";
+    const satSplit = state.uniq.satisfying_split || "50_50";
+
     const thumb = state.analysis?.video?.thumbnail || "";
     const bgCss = thumb ? `url("${thumb}")` : "linear-gradient(135deg, #1d243b, #0e121b)";
 
-    const isSplit = isVert && state.cropMode === "split";
+    const isSplit = isVert && state.cropMode === "split" && !hasSat;
     const isBlur = isVert && state.cropMode === "blur";
     const isSmart = isVert && state.cropMode === "smart";
 
     canvas.classList.toggle("mode-blur", isBlur);
+    canvas.classList.toggle("has-sat", hasSat);
+    canvas.classList.toggle("sat-50-50", hasSat && satSplit === "50_50");
+    canvas.classList.toggle("sat-58-42", hasSat && satSplit === "58_42");
     els.liveBgBlur.classList.toggle("hidden", !isBlur);
     els.liveSplitTop.classList.toggle("hidden", !isSplit);
     els.liveSplitBot.classList.toggle("hidden", !isSplit);
     els.liveMainImg.classList.toggle("hidden", isSplit);
+    els.liveSatPanel.classList.toggle("hidden", !hasSat);
     els.liveFaceGuide.classList.toggle("hidden", !isSmart);
+
+    if (hasSat) {
+      ensureSatPreviewRunning();
+    } else {
+      stopSatPreviewLoop();
+    }
 
     els.liveBgBlur.style.backgroundImage = bgCss;
     els.liveMainImg.style.backgroundImage = bgCss;
@@ -1779,6 +1827,349 @@
       state.livePreviewWordIdx = (state.livePreviewWordIdx + 1) % 12;
       updateLivePreview();
     }, 620);
+  }
+
+  // ===== Live Mini-Preview Canvas for the 9 Satisfying Physics Modes =====
+  function stopSatPreviewLoop() {
+    if (state.satPreviewRaf) {
+      cancelAnimationFrame(state.satPreviewRaf);
+      state.satPreviewRaf = null;
+    }
+  }
+
+  function initBattlePreviewGrid() {
+    const g = [];
+    for (let y = 0; y < 12; y++) {
+      const row = [];
+      for (let x = 0; x < 12; x++) row.push(x < 6 ? 0 : 1);
+      g.push(row);
+    }
+    return {
+      grid: g,
+      balls: [
+        { x: 3.1, y: 5.2, vx: 3.8, vy: 2.7, team: 0 },
+        { x: 8.9, y: 6.8, vx: -3.5, vy: -3.1, team: 1 },
+      ],
+    };
+  }
+
+  function drawSatPreviewFrame(nowMs) {
+    const cv = els.liveSatCanvas;
+    if (!cv || els.liveSatPanel.classList.contains("hidden")) {
+      stopSatPreviewLoop();
+      return;
+    }
+    const ctx = cv.getContext("2d");
+    const W = cv.width;
+    const H = cv.height;
+    const cx = W / 2;
+    const cy = H / 2;
+    const R = Math.min(W, H) * 0.41;
+    const t = nowMs * 0.001;
+
+    const reqMode = state.uniq.satisfying_bg || "off";
+    const activeMode = reqMode === "random" ? SAT_ALL_IDS[Math.floor(t / 2.6) % SAT_ALL_IDS.length] : reqMode;
+
+    const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, Math.max(W, H) * 0.68);
+    grad.addColorStop(0, "#15182c");
+    grad.addColorStop(1, "#07080f");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.lineCap = "round";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+
+    if (activeMode === "rings" || activeMode === "gap") {
+      const isGap = activeMode === "gap";
+      const n = isGap ? 6 : 9;
+      const gap = isGap ? 0.24 : 0.42;
+      const brokenCount = Math.floor((t * 0.65) % (n + 1));
+      for (let i = brokenCount; i < n; i++) {
+        const frac = i / Math.max(1, n - 1);
+        const rr = ((isGap ? 0.26 : 0.2) + (isGap ? 0.74 : 0.8) * frac) * R;
+        const ang = t * (0.7 + frac * 0.8) * (i % 2 === 0 ? 1 : -1) + i * 0.9;
+        ctx.strokeStyle = `hsl(${(190 + frac * 170) % 360}, 95%, 62%)`;
+        ctx.lineWidth = isGap ? 2.6 : 2.2;
+        ctx.beginPath();
+        ctx.arc(cx, cy, rr, ang + gap / 2, ang + Math.PI * 2 - gap / 2);
+        ctx.stroke();
+      }
+      const curR = Math.max(12, ((isGap ? 0.26 : 0.2) + (Math.min(brokenCount, n - 1) / Math.max(1, n - 1)) * 0.72) * R - 6);
+      const bx = cx + Math.cos(t * 4.3) * curR * 0.72;
+      const by = cy + Math.sin(t * 5.7) * curR * 0.72;
+      ctx.fillStyle = isGap ? "#5ff0ff" : "#ffffff";
+      ctx.beginPath();
+      ctx.arc(bx, by, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = "rgba(235,240,255,0.88)";
+      ctx.font = "800 18px Segoe UI, Arial";
+      ctx.fillText(isGap ? String(brokenCount * 3) : String(Math.max(0, n - brokenCount)), cx, cy - (isGap ? 6 : 0));
+      if (isGap) {
+        ctx.fillStyle = "rgba(180,195,235,0.75)";
+        ctx.font = "600 9px Segoe UI, Arial";
+        ctx.fillText("уровень 1", cx, cy + 10);
+      }
+    } else if (activeMode === "multiply") {
+      const ang = t * 1.15;
+      const gap = 0.56;
+      ctx.strokeStyle = "#8c6dff";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(cx, cy, R, ang + gap / 2, ang + Math.PI * 2 - gap / 2);
+      ctx.stroke();
+      const count = 4 + Math.floor((t * 3.2) % 18);
+      for (let i = 0; i < count; i++) {
+        const a = t * (1.8 + (i % 5) * 0.45) + i * 1.7;
+        const rr = R * (0.25 + 0.62 * Math.abs(Math.sin(t * 1.4 + i)));
+        ctx.fillStyle = `hsl(${(i * 41) % 360}, 95%, 64%)`;
+        ctx.beginPath();
+        ctx.arc(cx + Math.cos(a) * rr, cy + Math.sin(a * 1.25) * rr, 3.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = "rgba(255,255,255,0.85)";
+      ctx.font = "800 20px Segoe UI, Arial";
+      ctx.fillText(String(count), cx, cy);
+    } else if (activeMode === "grow") {
+      ctx.strokeStyle = "#5ad4ff";
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(cx, cy, R, 0, Math.PI * 2);
+      ctx.stroke();
+      const bounces = Math.floor((t * 2.5) % 24);
+      const br = Math.min(R * 0.78, 6 + bounces * (R * 0.028));
+      const orbit = Math.max(0, R - br - 2);
+      const bx = cx + Math.cos(t * 3.3) * orbit * 0.85;
+      const by = cy + Math.sin(t * 4.7) * orbit * 0.85;
+      ctx.fillStyle = `hsl(${(bounces * 16 + 320) % 360}, 92%, 62%)`;
+      ctx.beginPath();
+      ctx.arc(bx, by, br, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "rgba(255,255,255,0.86)";
+      ctx.font = "800 18px Segoe UI, Arial";
+      ctx.fillText(String(bounces), cx, cy);
+    } else if (activeMode === "traps") {
+      ctx.strokeStyle = "#5a6898";
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(cx, cy, R, 0, Math.PI * 2);
+      ctx.stroke();
+      const tr = R * 0.36;
+      const off = tr * 0.62;
+      const drawTrap = (tx, a, col) => {
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(tx, cy, tr, a + 0.42, a + Math.PI * 2 - 0.42);
+        ctx.stroke();
+      };
+      drawTrap(cx - off, t * 1.1, "#ff55a3");
+      drawTrap(cx + off, -t * 1.1 + 1.2, "#4ef0ff");
+      const cnt = 5 + Math.floor((t * 2.5) % 14);
+      for (let i = 0; i < cnt; i++) {
+        const a = t * 2.2 + i * 2.1;
+        const rr = R * (0.2 + 0.6 * Math.abs(Math.cos(t * 1.3 + i)));
+        ctx.fillStyle = `hsl(${(i * 53) % 360}, 95%, 64%)`;
+        ctx.beginPath();
+        ctx.arc(cx + Math.cos(a) * rr, cy + Math.sin(a * 1.1) * rr, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = "#e8edff";
+      ctx.font = "800 13px Segoe UI, Arial";
+      ctx.fillText(String(cnt), cx, H - 11);
+    } else if (activeMode === "spikes") {
+      const halfW = R * 0.72;
+      const topY = 18;
+      const botY = H - 22;
+      const teeth = 5;
+      const stepY = (botY - 14 - topY) / teeth;
+      ctx.strokeStyle = "#916bff";
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(cx - halfW, topY);
+      for (let i = 0; i < teeth; i++) {
+        const y0 = topY + i * stepY;
+        ctx.lineTo(cx - halfW + 12, y0 + stepY * 0.5);
+        ctx.lineTo(cx - halfW, y0 + stepY);
+      }
+      ctx.lineTo(cx - 11, botY);
+      ctx.moveTo(cx + halfW, topY);
+      for (let i = 0; i < teeth; i++) {
+        const y0 = topY + i * stepY;
+        ctx.lineTo(cx + halfW - 12, y0 + stepY * 0.5);
+        ctx.lineTo(cx + halfW, y0 + stepY);
+      }
+      ctx.lineTo(cx + 11, botY);
+      ctx.stroke();
+
+      ctx.strokeStyle = "#39ff7a";
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.moveTo(cx - 11, botY);
+      ctx.lineTo(cx + 11, botY);
+      ctx.stroke();
+
+      for (let i = 0; i < 9; i++) {
+        const ph = (t * 0.65 + i * 0.13) % 1;
+        const bx = cx + Math.sin(ph * 14 + i * 2.1) * (halfW - 18) * (1 - ph * 0.55);
+        const by = topY + ph * (botY - topY);
+        ctx.fillStyle = `hsl(${(170 + i * 26) % 360}, 95%, 64%)`;
+        ctx.beginPath();
+        ctx.arc(bx, by, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = "#e8edff";
+      ctx.font = "800 12px Segoe UI, Arial";
+      ctx.fillText(String(8 + Math.floor((t * 2) % 20)), cx, 10);
+    } else if (activeMode === "race") {
+      const rcy = cy + 8;
+      const rR = R * 0.92;
+      ctx.strokeStyle = "#525e8c";
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(cx, rcy, rR, 0, Math.PI * 2);
+      ctx.stroke();
+      [0.34, 0.5, 0.66].forEach((f, idx) => {
+        const rot = Math.sin(t * (0.8 + idx * 0.25)) * 0.45 * (idx % 2 === 0 ? 1 : -1);
+        ctx.strokeStyle = ["#50d8ff", "#9b6eff", "#ff68a8"][idx];
+        ctx.lineWidth = 2.3;
+        ctx.beginPath();
+        ctx.arc(cx, rcy, rR * f, Math.PI + rot, Math.PI * 2 + rot);
+        ctx.stroke();
+      });
+      const rCols = ["#ff4d6d", "#ffd93d", "#39ff7a", "#38e4ff"];
+      rCols.forEach((col, i) => {
+        const a = t * (2.2 + i * 0.35) + i * 1.5;
+        const rr = rR * (0.28 + 0.54 * Math.abs(Math.sin(t * 1.5 + i * 0.9)));
+        const bx = cx + Math.cos(a) * rr;
+        const by = rcy + Math.sin(a * 1.2) * rr;
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        ctx.arc(bx, by, 6.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#0b0d14";
+        ctx.font = "800 7px Segoe UI, Arial";
+        ctx.fillText(`x${i + 1}`, bx, by + 0.5);
+
+        ctx.fillStyle = col;
+        ctx.font = "800 10px Segoe UI, Arial";
+        ctx.fillText(String(Math.floor(t * (i + 2) * 3) % 99), 26 + i * 44, 11);
+      });
+    } else if (activeMode === "plinko") {
+      const rows = 8;
+      const topY = 22;
+      const step = 11.5;
+      ctx.fillStyle = "rgba(175, 200, 240, 0.78)";
+      for (let r = 0; r < rows; r++) {
+        const cnt = r + 3;
+        const y = topY + r * step;
+        const startX = cx - ((cnt - 1) * step) / 2;
+        for (let c = 0; c < cnt; c++) {
+          ctx.beginPath();
+          ctx.arc(startX + c * step, y, 1.8, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      const bins = rows + 1;
+      const binW = step;
+      const leftBin = cx - (bins * binW) / 2;
+      const baseH = H - 8;
+      for (let i = 0; i < bins; i++) {
+        const d = (i - (bins - 1) / 2) / (bins * 0.25);
+        const h = Math.max(4, Math.exp(-0.5 * d * d) * 32 * (0.65 + 0.35 * Math.sin(t * 1.2 + i * 0.3)));
+        ctx.fillStyle = `hsl(${190 + (i / bins) * 140}, 92%, 60%)`;
+        ctx.fillRect(leftBin + i * binW + 1.5, baseH - h, binW - 3, h);
+      }
+      for (let i = 0; i < 6; i++) {
+        const ph = (t * 0.8 + i * 0.17) % 1;
+        const bx = cx + Math.sin(ph * 11 + i * 2.7) * ph * 38;
+        const by = topY - 4 + ph * (rows * step);
+        ctx.fillStyle = "#ffe04d";
+        ctx.beginPath();
+        ctx.arc(bx, by, 2.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = "#e8edff";
+      ctx.font = "800 11px Segoe UI, Arial";
+      ctx.fillText(String(24 + Math.floor(t * 8)), cx, 10);
+    } else if (activeMode === "battle") {
+      if (!state.satPreviewState || state.satPreviewState.kind !== "battle") {
+        state.satPreviewState = { kind: "battle", last: nowMs, ...initBattlePreviewGrid() };
+      }
+      const st = state.satPreviewState;
+      const dt = Math.min(0.05, Math.max(0.004, (nowMs - st.last) / 1000));
+      st.last = nowMs;
+      const N = 12;
+      st.balls.forEach((b) => {
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+        if (b.x < 0.45) { b.x = 0.45; b.vx = Math.abs(b.vx); }
+        if (b.x > N - 0.45) { b.x = N - 0.45; b.vx = -Math.abs(b.vx); }
+        if (b.y < 0.45) { b.y = 0.45; b.vy = Math.abs(b.vy); }
+        if (b.y > N - 0.45) { b.y = N - 0.45; b.vy = -Math.abs(b.vy); }
+        for (let k = 0; k < 8; k++) {
+          const a = (k * Math.PI) / 4;
+          const gx = Math.floor(b.x + Math.cos(a) * 0.46);
+          const gy = Math.floor(b.y + Math.sin(a) * 0.46);
+          if (gx >= 0 && gx < N && gy >= 0 && gy < N && st.grid[gy][gx] !== b.team) {
+            st.grid[gy][gx] = b.team;
+            if (Math.abs(Math.cos(a)) >= Math.abs(Math.sin(a))) b.vx = -b.vx;
+            else b.vy = -b.vy;
+            break;
+          }
+        }
+      });
+
+      const side = Math.min(W - 28, H - 30);
+      const x0 = cx - side / 2;
+      const y0 = 22 + (H - 26 - side) / 2;
+      const cell = side / N;
+      let cntA = 0;
+      for (let gy = 0; gy < N; gy++) {
+        for (let gx = 0; gx < N; gx++) {
+          const team = st.grid[gy][gx];
+          if (team === 0) cntA++;
+          ctx.fillStyle = team === 0 ? "#1bd2f5" : "#ff4488";
+          ctx.fillRect(x0 + gx * cell, y0 + gy * cell, Math.ceil(cell), Math.ceil(cell));
+        }
+      }
+      ctx.strokeStyle = "#dbe4ff";
+      ctx.lineWidth = 1.6;
+      ctx.strokeRect(x0, y0, side, side);
+      st.balls.forEach((b) => {
+        ctx.fillStyle = b.team === 0 ? "#ff4488" : "#1bd2f5";
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(x0 + b.x * cell, y0 + b.y * cell, cell * 0.42, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      });
+      ctx.font = "800 11px Segoe UI, Arial";
+      ctx.fillStyle = "#1bd2f5";
+      ctx.fillText(String(cntA), cx - 18, 11);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(":", cx, 11);
+      ctx.fillStyle = "#ff4488";
+      ctx.fillText(String(N * N - cntA), cx + 18, 11);
+    }
+
+    if (reqMode === "random") {
+      ctx.fillStyle = "rgba(10,12,22,0.75)";
+      ctx.fillRect(4, 4, 52, 14);
+      ctx.fillStyle = "#c4b5fd";
+      ctx.font = "700 8px Segoe UI, Arial";
+      ctx.fillText(`🎲 ${SAT_MODE_INFO[activeMode]?.short || ""}`, 30, 11);
+    }
+
+    state.satPreviewRaf = requestAnimationFrame(drawSatPreviewFrame);
+  }
+
+  function ensureSatPreviewRunning() {
+    if (!state.satPreviewRaf) {
+      state.satPreviewRaf = requestAnimationFrame(drawSatPreviewFrame);
+    }
   }
 
   // ===== Source Tabs, Niche Preset & Analyze Submit =====
@@ -1974,6 +2365,7 @@
     state.aspectRatio = btn.dataset.value;
     els.aspectRatioGroup.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
     els.cropModeGroup.classList.toggle("hidden", state.aspectRatio !== "9:16");
+    els.satisfyingGroup.classList.toggle("hidden", state.aspectRatio !== "9:16");
     updateLivePreview();
     saveStudioPrefs();
   });
@@ -2244,6 +2636,28 @@
       b.classList.toggle("active", Math.abs(parseFloat(b.dataset.speed) - u.speed) < 0.005);
     });
 
+    // Sync Satisfying Physics controls
+    const satMode = u.satisfying_bg || "off";
+    const satSplit = u.satisfying_split || "50_50";
+    const satAudio = u.satisfying_audio !== false;
+    const satDb = typeof u.satisfying_audio_db === "number" ? u.satisfying_audio_db : -18;
+    const satInfo = SAT_MODE_INFO[satMode] || SAT_MODE_INFO.off;
+
+    els.satSummaryBadge.textContent = satInfo.short;
+    els.satSummaryBadge.classList.toggle("badge-accent", satMode !== "off");
+    els.satisfyingModeGroup.querySelectorAll(".chip-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.sat === satMode);
+    });
+    els.satisfyingExtraBox.classList.toggle("hidden", satMode === "off");
+    els.satModeHint.textContent = satInfo.hint || "";
+    els.satisfyingSplitGroup.querySelectorAll(".chip-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.split === satSplit);
+    });
+    els.satisfyingAudioCheck.checked = satAudio;
+    els.satisfyingAudioVolRow.classList.toggle("hidden", !satAudio);
+    els.satisfyingAudioSlider.value = String(satDb);
+    els.satisfyingAudioReadout.textContent = `${satDb} дБ`;
+
     if (state.analysis) updateDurationMeter();
     updateLivePreview();
     saveStudioPrefs();
@@ -2254,12 +2668,44 @@
     if (!btn) return;
     const preset = btn.dataset.preset;
     if (UNIQ_PRESETS[preset]) {
-      state.uniq = { ...UNIQ_PRESETS[preset] };
+      state.uniq = {
+        ...UNIQ_PRESETS[preset],
+        satisfying_bg: state.uniq.satisfying_bg || "off",
+        satisfying_split: state.uniq.satisfying_split || "50_50",
+        satisfying_audio: state.uniq.satisfying_audio !== false,
+        satisfying_audio_db: state.uniq.satisfying_audio_db ?? -18,
+      };
     } else {
       state.uniq.enabled = true;
       state.uniq.preset = "custom";
     }
     syncUniqUI();
+  });
+
+  els.satisfyingModeGroup.addEventListener("click", (e) => {
+    const btn = e.target.closest(".chip-btn");
+    if (!btn) return;
+    state.uniq.satisfying_bg = btn.dataset.sat || "off";
+    state.satPreviewState = null;
+    syncUniqUI();
+  });
+
+  els.satisfyingSplitGroup.addEventListener("click", (e) => {
+    const btn = e.target.closest(".chip-btn");
+    if (!btn) return;
+    state.uniq.satisfying_split = btn.dataset.split || "50_50";
+    syncUniqUI();
+  });
+
+  els.satisfyingAudioCheck.addEventListener("change", () => {
+    state.uniq.satisfying_audio = els.satisfyingAudioCheck.checked;
+    syncUniqUI();
+  });
+
+  els.satisfyingAudioSlider.addEventListener("input", () => {
+    state.uniq.satisfying_audio_db = parseFloat(els.satisfyingAudioSlider.value) || -18;
+    els.satisfyingAudioReadout.textContent = `${state.uniq.satisfying_audio_db} дБ`;
+    saveStudioPrefs();
   });
 
   [
@@ -2650,8 +3096,9 @@
 
     const durLabel = job.duration ? `${job.duration.toFixed(1)} сек` : "";
     const subLabel = job.burn_subtitles ? "• субтитры" : "";
+    const satLabel = job.satisfying_mode ? `• 🎮 ${SAT_MODE_INFO[job.satisfying_mode]?.short || job.satisfying_mode}` : "";
     const uniqLabel = job.uniqualized ? "• уникализация" : "";
-    els.outputMeta.textContent = `${job.aspect_ratio} • ${durLabel} ${subLabel} ${uniqLabel}`.replace(/\s+/g, " ").trim();
+    els.outputMeta.textContent = `${job.aspect_ratio} • ${durLabel} ${subLabel} ${satLabel} ${uniqLabel}`.replace(/\s+/g, " ").trim();
 
     if (job.viral_metrics) {
       const vm = job.viral_metrics;
@@ -2815,6 +3262,7 @@
       const durTxt = item.duration ? `${item.duration.toFixed(1)} сек` : "";
       const extra = [
         item.burn_subtitles ? "субтитры" : "",
+        item.satisfying_mode ? `🎮 ${SAT_MODE_INFO[item.satisfying_mode]?.short || item.satisfying_mode}` : "",
         item.uniqualized ? "уникализация" : "",
       ].filter(Boolean).join(" • ");
       meta.textContent = `${item.aspect_ratio} • ${durTxt}${extra ? " • " + extra : ""}`;

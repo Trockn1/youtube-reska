@@ -50,6 +50,7 @@ from .renderer import (
     generate_srt_text,
     render_short_video,
 )
+from .satisfying_bg import SATISFYING_MODES
 from .whisper_service import is_whisper_available, transcribe_media
 from .youtube_service import (
     clear_cache,
@@ -188,6 +189,7 @@ def health() -> dict:
         "supported_subtitle_fonts": SUPPORTED_SUBTITLE_FONTS,
         "supported_cookie_browsers": SUPPORTED_COOKIE_BROWSERS,
         "niche_presets": {k: v["label"] for k, v in NICHE_PRESETS.items()},
+        "satisfying_modes": SATISFYING_MODES,
         "music_files": _list_asset_files(MUSIC_DIR, ALLOWED_MUSIC_EXTS),
         "watermark_files": _list_asset_files(WATERMARK_DIR, ALLOWED_WM_EXTS),
     }
@@ -722,6 +724,7 @@ def _run_render_pipeline(job_id: str, req: RenderRequest) -> None:
                 download_filename=filename,
                 duration=final_dur,
                 encoder_used=meta_out.get("encoder_used"),
+                satisfying_mode=meta_out.get("satisfying_mode_used"),
             )
             with JOBS_LOCK:
                 job = JOBS[job_id]
@@ -741,7 +744,10 @@ def _enqueue_render_job(req: RenderRequest, batch_id: str | None = None, pack_id
     valid_clips = _validate_render_clips(req)
     req_clean = req.model_copy(update={"clips": valid_clips})
 
-    uniq_enabled = bool(req.uniqualization.enabled and req.uniqualization.preset != "off")
+    uniq_enabled = bool(
+        (req.uniqualization.enabled and req.uniqualization.preset != "off")
+        or (req.aspect_ratio == "9:16" and req.uniqualization.satisfying_bg != "off")
+    )
     viral_metrics = req.viral_metrics
     if viral_metrics is None:
         # Always compute 0-100 viral metrics for every rendered cut even if caller didn't pass them

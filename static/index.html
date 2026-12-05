@@ -485,6 +485,9 @@
                 <div id="liveSplitTop" class="live-split-pane hidden"></div>
                 <div id="liveSplitBot" class="live-split-pane hidden"></div>
                 <div id="liveMainImg" class="live-main-img"></div>
+                <div id="liveSatPanel" class="live-sat-panel hidden">
+                  <canvas id="liveSatCanvas" width="186" height="166"></canvas>
+                </div>
                 <div id="liveFaceGuide" class="live-face-guide"><span>Face AI</span></div>
                 <div id="liveProgressBar" class="live-progress-bar"></div>
                 <img id="liveWatermarkImg" class="live-watermark-img hidden" src="" alt="" />
@@ -602,6 +605,50 @@
                   <button type="button" class="chip-btn" data-speed="1.08">1.08×</button>
                   <button type="button" class="chip-btn" data-speed="1.12">1.12×</button>
                 </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Satisfying Physics Split-Screen (9:16 Retention) -->
+          <div class="setting-group" id="satisfyingGroup">
+            <div class="setting-label-row">
+              <span class="setting-label">🎮 Удерживающая физика снизу (9:16)</span>
+              <span id="satSummaryBadge" class="badge">Выкл</span>
+            </div>
+
+            <div class="sat-chips-grid" id="satisfyingModeGroup">
+              <button type="button" class="chip-btn active" data-sat="off" title="Обычный вертикальный ролик без нижней анимации">Выкл</button>
+              <button type="button" class="chip-btn" data-sat="random" title="Случайная из 9 физических анимаций на каждый шортс">🎲 Случайная</button>
+              <button type="button" class="chip-btn" data-sat="rings" title="Побег из колец: 9–14 вращающихся колец, прорезь, рассыпание и ноты">1. Кольца</button>
+              <button type="button" class="chip-btn" data-sat="multiply" title="Размножение: вылетевший через прорезь шарик взрывается и рождает два новых">2. Размнож.</button>
+              <button type="button" class="chip-btn" data-sat="gap" title="Попади в просвет: узкие прорези, уровни, очки +N и расширение при промахе">3. Просвет</button>
+              <button type="button" class="chip-btn" data-sat="grow" title="Растущий шар: каждый отскок +4.5% к радиусу до взрыва на 160 частиц">4. Рост</button>
+              <button type="button" class="chip-btn" data-sat="traps" title="Ловушки-размножители: две перекрывающиеся дуги делят зажатые шары надвое">5. Ловушки</button>
+              <button type="button" class="chip-btn" data-sat="spikes" title="Шахта с шипами: зигзаг-пила, воронка к зелёному выходу и размножение">6. Шипы</button>
+              <button type="button" class="chip-btn" data-sat="race" title="Гонка шариков: 4 крупных шара x1–x4 бьются о 3 дуги, борьба за лидерство">7. Гонка</button>
+              <button type="button" class="chip-btn" data-sat="plinko" title="Плинко: треугольник штырьков и растущие столбцы гистограммы снизу">8. Плинко</button>
+              <button type="button" class="chip-btn" data-sat="battle" title="Битва цветов: два шара захватывают клетки поля, переворачивая цвет врага">9. Битва</button>
+            </div>
+
+            <div id="satisfyingExtraBox" class="sub-panel hidden">
+              <div id="satModeHint" class="sat-mode-hint"></div>
+              <div class="sub-panel-row">
+                <span class="mini-label">Пропорции сплит-экрана (Видео / Физика)</span>
+                <div class="chip-group" id="satisfyingSplitGroup">
+                  <button type="button" class="chip-btn active" data-split="50_50">50 / 50</button>
+                  <button type="button" class="chip-btn" data-split="58_42">58 / 42 (больше видео)</button>
+                </div>
+              </div>
+              <label class="uniq-check">
+                <input type="checkbox" id="satisfyingAudioCheck" checked />
+                <span>Синтез музыкальных нот и звуков отскоков</span>
+              </label>
+              <label class="slider-row" id="satisfyingAudioVolRow">
+                <span>Громкость звуков физики: <strong id="satisfyingAudioReadout">-18 дБ</strong></span>
+                <input id="satisfyingAudioSlider" type="range" min="-32" max="-8" step="1" value="-18" />
+              </label>
+              <div class="sat-tip-row">
+                <small>Совет: субтитры «По центру» ложатся точно на границу между видео и физикой.</small>
               </div>
             </div>
           </div>

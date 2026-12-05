@@ -18,6 +18,7 @@ from .reframe_service import (
     build_split_screen_filter,
     detect_best_face_score_in_frame,
 )
+from .satisfying_bg import generate_satisfying_media, resolve_satisfying_mode
 from .silence_service import apply_silence_removal
 from .youtube_service import get_ffmpeg_exe
 
@@ -745,8 +746,19 @@ def render_short_video(
             f"Итоговая длительность ({final_duration:.1f} с при темпе {speed:.2f}×) превышает лимит 60 секунд."
         )
 
+    resolved_sat_mode = resolve_satisfying_mode(uniq.satisfying_bg) if aspect_ratio == "9:16" else None
+    use_satisfying = resolved_sat_mode is not None
+    if use_satisfying:
+        top_h, bot_h = (960, 960) if uniq.satisfying_split == "50_50" else (1104, 816)
+        vid_w, vid_h = 1080, top_h
+    else:
+        top_h, bot_h = (1920, 0) if aspect_ratio == "9:16" else (1080, 0)
+        vid_w, vid_h = (1080, 1920) if aspect_ratio == "9:16" else (1920, 1080)
+
     per_clip_tracks: list[Optional[dict]] = [None] * len(valid_pairs)
-    use_per_clip_reframe = aspect_ratio == "9:16" and crop_mode in ("smart", "split")
+    use_per_clip_reframe = aspect_ratio == "9:16" and (
+        crop_mode == "smart" or (crop_mode == "split" and not use_satisfying)
+    )
     if use_per_clip_reframe:
         if progress_cb:
             label = "Трекинг лиц спикера (Smart Reframe)..." if crop_mode == "smart" else "Поиск спикеров для Split-Screen..."
@@ -763,12 +775,32 @@ def render_short_video(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ass_path: Optional[Path] = None
     filter_script_path: Optional[Path] = None
+    sat_vid_path: Optional[Path] = None
+    sat_aud_path: Optional[Path] = None
     top_hook_text = short_title if (uniq_on and uniq.top_hook_banner) else None
 
     use_music = bool(music_path and music_path.exists())
     use_watermark = bool(watermark_path and watermark_path.exists())
 
     try:
+        if use_satisfying and resolved_sat_mode is not None:
+            sat_vid_candidate = output_path.with_suffix(".sat.mp4")
+            sat_aud_candidate = output_path.with_suffix(".sat.wav") if uniq.satisfying_audio else None
+            resolved_sat_mode, sat_vid_path, sat_aud_path = generate_satisfying_media(
+                mode=resolved_sat_mode,
+                width=1080,
+                height=bot_h,
+                duration=final_duration + 0.15,
+                video_out=sat_vid_candidate,
+                audio_out=sat_aud_candidate,
+                fps=30,
+                ffmpeg_exe=ffmpeg_exe,
+                encoder_args=encoder_args,
+                progress_cb=progress_cb,
+            )
+            if meta_out is not None:
+                meta_out["satisfying_mode_used"] = resolved_sat_mode
+
         if (burn_subtitles and transcript) or top_hook_text:
             candidate_ass = output_path.with_suffix(".ass")
             ass_path = generate_ass_overlay(
@@ -807,6 +839,18 @@ def render_short_video(
             cmd.extend(["-i", str(watermark_path)])
             next_input_idx += 1
 
+        sat_v_idx: Optional[int] = None
+        if use_satisfying and sat_vid_path is not None and sat_vid_path.exists():
+            sat_v_idx = next_input_idx
+            cmd.extend(["-i", str(sat_vid_path)])
+            next_input_idx += 1
+
+        sat_a_idx: Optional[int] = None
+        if use_satisfying and sat_aud_path is not None and sat_aud_path.exists():
+            sat_a_idx = next_input_idx
+            cmd.extend(["-i", str(sat_aud_path)])
+            next_input_idx += 1
+
         filter_parts: list[str] = []
         concat_inputs: list[str] = []
         n = len(valid_pairs)
@@ -817,7 +861,7 @@ def render_short_video(
                 track = per_clip_tracks[idx] or {}
                 base_tag = f"vb{idx}"
                 filter_parts.append(f"[{idx}:v]fps=30,setpts=PTS-STARTPTS[{base_tag}]")
-                if crop_mode == "split":
+                if crop_mode == "split" and not use_satisfying:
                     filter_parts.append(
                         build_split_screen_filter(
                             in_label=base_tag,
@@ -830,15 +874,16 @@ def render_short_video(
                 else:
                     src_w = float(track.get("src_w") or 1920)
                     src_h = float(track.get("src_h") or 1080)
-                    if (src_w / max(1.0, src_h)) > (1080.0 / 1920.0 + 0.04):
+                    if (src_w / max(1.0, src_h)) > (vid_w / max(1.0, vid_h) + 0.04):
                         x_expr = build_smart_crop_x_expr(track.get("keyframes") or [(0.0, 0.5)])
                         filter_parts.append(
-                            f"[{base_tag}]scale=1080:1920:force_original_aspect_ratio=increase,"
-                            f"crop=1080:1920:x='{x_expr}':y=0,setsar=1[v{idx}]"
+                            f"[{base_tag}]scale={vid_w}:{vid_h}:force_original_aspect_ratio=increase,"
+                            f"crop={vid_w}:{vid_h}:x='{x_expr}':y='clip(0.38*ih-oh/2,0,ih-oh)',setsar=1[v{idx}]"
                         )
                     else:
                         filter_parts.append(
-                            f"[{base_tag}]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[v{idx}]"
+                            f"[{base_tag}]scale={vid_w}:{vid_h}:force_original_aspect_ratio=increase,"
+                            f"crop={vid_w}:{vid_h}:x='(iw-ow)/2':y='clip(0.38*ih-oh/2,0,ih-oh)',setsar=1[v{idx}]"
                         )
             else:
                 filter_parts.append(f"[{idx}:v]fps=30,setpts=PTS-STARTPTS[v{idx}]")
@@ -861,20 +906,21 @@ def render_short_video(
 
         target_w, target_h = (1080, 1920) if aspect_ratio == "9:16" else (1920, 1080)
 
-        # 1) Format aspect ratio
+        # 1) Format aspect ratio (or top panel when split-screen satisfying physics is active)
         if use_per_clip_reframe:
             cur_v = "catv"
         elif aspect_ratio == "9:16":
             if crop_mode == "blur":
                 filter_parts.append(
-                    "[catv]split=2[bg][fg];"
-                    "[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,gblur=sigma=28,eq=brightness=-0.12[bgb];"
-                    "[fg]scale=1080:1920:force_original_aspect_ratio=decrease[fgf];"
-                    "[bgb][fgf]overlay=(W-w)/2:(H-h)/2,setsar=1[fmtv]"
+                    f"[catv]split=2[bg][fg];"
+                    f"[bg]scale={vid_w}:{vid_h}:force_original_aspect_ratio=increase,crop={vid_w}:{vid_h},gblur=sigma=28,eq=brightness=-0.12[bgb];"
+                    f"[fg]scale={vid_w}:{vid_h}:force_original_aspect_ratio=decrease[fgf];"
+                    f"[bgb][fgf]overlay=(W-w)/2:(H-h)/2,setsar=1[fmtv]"
                 )
             else:
                 filter_parts.append(
-                    "[catv]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[fmtv]"
+                    f"[catv]scale={vid_w}:{vid_h}:force_original_aspect_ratio=increase,"
+                    f"crop={vid_w}:{vid_h}:x='(iw-ow)/2':y='clip(0.38*ih-oh/2,0,ih-oh)',setsar=1[fmtv]"
                 )
             cur_v = "fmtv"
         else:
@@ -885,16 +931,16 @@ def render_short_video(
 
         cur_a = "cata"
 
-        # 2) Video & audio uniqualization chain
+        # 2) Video & audio uniqualization chain (applied to main video before bottom satisfying panel stack)
         if uniq_on:
             v_ops: list[str] = []
             if uniq.mirror_flip:
                 v_ops.append("hflip")
             if uniq.zoom_crop:
                 zoom_factor = 1.09 if uniq.preset == "strong" else 1.06
-                zw = int(round(target_w * zoom_factor)) // 2 * 2
-                zh = int(round(target_h * zoom_factor)) // 2 * 2
-                v_ops.append(f"scale={zw}:{zh},crop={target_w}:{target_h},setsar=1")
+                zw = int(round(vid_w * zoom_factor)) // 2 * 2
+                zh = int(round(vid_h * zoom_factor)) // 2 * 2
+                v_ops.append(f"scale={zw}:{zh},crop={vid_w}:{vid_h},setsar=1")
             if uniq.color_grade:
                 if uniq.preset == "strong":
                     v_ops.append("eq=contrast=1.09:saturation=1.18:brightness=0.025,hue=h=5,unsharp=5:5:0.55:5:5:0.0")
@@ -907,7 +953,7 @@ def render_short_video(
                 total_frames = max(30, int(round(final_duration * 30)))
                 step_z = 0.07 / total_frames
                 v_ops.append(
-                    f"zoompan=z='min(1+{step_z:.6f}*on,1.07)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={target_w}x{target_h}:fps=30,setsar=1"
+                    f"zoompan=z='min(1+{step_z:.6f}*on,1.07)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={vid_w}x{vid_h}:fps=30,setsar=1"
                 )
 
             if v_ops:
@@ -932,14 +978,31 @@ def render_short_video(
                     filter_parts.append(f"[{cur_a}]{','.join(a_ops)}[uniqa]")
                     cur_a = "uniqa"
 
-            if uniq.progress_bar:
-                bar_h = 12 if aspect_ratio == "9:16" else 10
-                dur_str = f"{max(0.5, final_duration):.3f}"
-                filter_parts.append(f"color=c=#ff3b5c:s={target_w}x{bar_h}:r=30:d={dur_str}[pbar]")
-                filter_parts.append(
-                    f"[{cur_v}][pbar]overlay=x='-w+(t/{dur_str})*w':y=0:shortest=1[progv]"
-                )
-                cur_v = "progv"
+        # 2b) Stack procedural satisfying physics animation below main video (9:16 split-screen)
+        if sat_v_idx is not None:
+            filter_parts.append(
+                f"[{cur_v}]trim=0:{final_duration:.3f},setpts=PTS-STARTPTS,fps=30,scale=1080:{top_h},setsar=1[topv]"
+            )
+            filter_parts.append(
+                f"[{sat_v_idx}:v]trim=0:{final_duration:.3f},setpts=PTS-STARTPTS,fps=30,scale=1080:{bot_h},setsar=1[satv]"
+            )
+            filter_parts.append(
+                f"[topv][satv]vstack=inputs=2,"
+                f"drawbox=x=0:y={top_h - 3}:w=1080:h=6:color=#0b0c16@0.95:t=fill,"
+                f"drawbox=x=0:y={top_h - 1}:w=1080:h=2:color=#7c5cff@0.95:t=fill,"
+                f"setsar=1[stkv]"
+            )
+            cur_v = "stkv"
+
+        # 2c) Top progress bar (over full 1080x1920 / 1920x1080 frame)
+        if uniq_on and uniq.progress_bar:
+            bar_h = 12 if aspect_ratio == "9:16" else 10
+            dur_str = f"{max(0.5, final_duration):.3f}"
+            filter_parts.append(f"color=c=#ff3b5c:s={target_w}x{bar_h}:r=30:d={dur_str}[pbar]")
+            filter_parts.append(
+                f"[{cur_v}][pbar]overlay=x='-w+(t/{dur_str})*w':y=0:shortest=1[progv]"
+            )
+            cur_v = "progv"
 
         # 3) Background music mixing with optional auto-ducking (sidechaincompress)
         if music_idx is not None:
@@ -963,6 +1026,22 @@ def render_short_video(
                 cur_a = "mixa"
             else:
                 cur_a = "bgm"
+                has_audio = True
+
+        # 3b) Satisfying physics musical sound effects mix
+        if sat_a_idx is not None:
+            sat_db = max(-36.0, min(-6.0, float(uniq.satisfying_audio_db)))
+            filter_parts.append(
+                f"[{sat_a_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"atrim=0:{final_duration:.3f},asetpts=PTS-STARTPTS,volume={sat_db:.1f}dB[sata]"
+            )
+            if has_audio:
+                filter_parts.append(
+                    f"[{cur_a}][sata]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[satmixa]"
+                )
+                cur_a = "satmixa"
+            else:
+                cur_a = "sata"
                 has_audio = True
 
         # 4) Standard -14 LUFS loudness normalization for Shorts/Reels/TikTok
@@ -1029,12 +1108,15 @@ def render_short_video(
             if meta_out is not None:
                 meta_out["encoder_used"] = enc_name
 
+            encode_start_pct = 65 if use_satisfying else 54
+            encode_span = 97 - encode_start_pct
+
             if progress_cb:
                 enc_tag = f"GPU {enc_name}" if enc_name != "libx264" else "CPU libx264"
                 if attempt_idx > 0:
-                    progress_cb(54, f"Переключение на {enc_tag}...")
+                    progress_cb(encode_start_pct, f"Переключение на {enc_tag}...")
                 else:
-                    progress_cb(54, f"Кодирование видео ({enc_tag})...")
+                    progress_cb(encode_start_pct, f"Кодирование видео ({enc_tag})...")
 
             proc = subprocess.Popen(
                 run_cmd,
@@ -1056,12 +1138,15 @@ def render_short_video(
                 if m and progress_cb and final_duration > 0:
                     cur_s = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
                     frac = min(1.0, max(0.0, cur_s / final_duration))
-                    pct = int(54 + frac * 43)
-                    stage_label = (
-                        "Уникализация + субтитры..."
-                        if (uniq_on and ass_path)
-                        else ("Наложение субтитров..." if ass_path else "Склейка и рендер видео...")
-                    )
+                    pct = int(encode_start_pct + frac * encode_span)
+                    if use_satisfying:
+                        stage_label = "Склейка Split-Screen + физика..."
+                    elif uniq_on and ass_path:
+                        stage_label = "Уникализация + субтитры..."
+                    elif ass_path:
+                        stage_label = "Наложение субтитров..."
+                    else:
+                        stage_label = "Склейка и рендер видео..."
                     progress_cb(pct, f"{stage_label} ({int(frac * 100)}%)")
 
             ret = proc.wait()
@@ -1071,7 +1156,7 @@ def render_short_video(
 
         raise RuntimeError(f"Ошибка FFmpeg при рендере:\n{last_tail}")
     finally:
-        for tmp_f in (ass_path, filter_script_path):
+        for tmp_f in (ass_path, filter_script_path, sat_vid_path, sat_aud_path):
             if tmp_f and tmp_f.exists():
                 try:
                     tmp_f.unlink()

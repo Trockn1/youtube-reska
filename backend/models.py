@@ -216,6 +216,22 @@ class RenderClipInput(BaseModel):
     title: str = ""
 
 
+SatisfyingBgMode = Literal[
+    "off",
+    "random",
+    "rings",
+    "multiply",
+    "gap",
+    "grow",
+    "traps",
+    "spikes",
+    "race",
+    "plinko",
+    "battle",
+]
+SatisfyingSplitRatio = Literal["50_50", "58_42"]
+
+
 class UniqualizationOptions(BaseModel):
     enabled: bool = True
     preset: Literal["off", "soft", "strong", "custom"] = "soft"
@@ -228,6 +244,10 @@ class UniqualizationOptions(BaseModel):
     progress_bar: bool = True
     top_hook_banner: bool = False
     strip_metadata: bool = True
+    satisfying_bg: SatisfyingBgMode = "off"
+    satisfying_split: SatisfyingSplitRatio = "50_50"
+    satisfying_audio: bool = True
+    satisfying_audio_db: float = Field(default=-18.0, ge=-36.0, le=-6.0)
 
 
 CropMode = Literal["crop", "blur", "smart", "split"]
@@ -341,6 +361,7 @@ class RenderJob(BaseModel):
     burn_subtitles: bool = True
     subtitle_style: str = "karaoke"
     uniqualized: bool = False
+    satisfying_mode: Optional[str] = None
     short_title: str = ""
     video_title: str = ""
     video_id: str = ""

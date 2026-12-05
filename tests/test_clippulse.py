@@ -849,3 +849,149 @@ def test_scene_cut_snap_char_wrap_natural_boundaries_and_cover_regen(tmp_path: P
     assert len(meta_out.get("synced_clips", [])) >= 1
     # Verify temporary .ffscript was cleaned up
     assert not out_mp4.with_suffix(".ffscript").exists()
+
+
+def test_all_nine_satisfying_physics_simulations():
+    import numpy as np
+    from backend.satisfying_bg import (
+        ALL_SATISFYING_MODE_IDS,
+        SATISFYING_MODES,
+        _TextRenderer,
+        create_simulation,
+        resolve_satisfying_mode,
+    )
+
+    assert len(ALL_SATISFYING_MODE_IDS) == 9
+    assert set(ALL_SATISFYING_MODE_IDS) == {
+        "rings", "multiply", "gap", "grow", "traps", "spikes", "race", "plinko", "battle"
+    }
+    assert resolve_satisfying_mode("off") is None
+    assert resolve_satisfying_mode("random", seed=7) in ALL_SATISFYING_MODE_IDS
+    for m in ALL_SATISFYING_MODE_IDS:
+        assert m in SATISFYING_MODES
+
+    txt = _TextRenderer()
+    w, h = 360, 320
+    for mode in ALL_SATISFYING_MODE_IDS:
+        sim = create_simulation(mode, w, h, seed=42)
+        for step_idx in range(120):  # 4 seconds at 30fps
+            sim.step(1.0 / 30.0)
+            if step_idx in (59, 119):
+                canvas = np.zeros((h, w, 3), dtype=np.uint8)
+                glow = np.zeros((h, w, 3), dtype=np.uint8)
+                sim.render(canvas, glow, txt)
+                assert canvas.shape == (h, w, 3)
+                assert int(canvas.max()) > 50, f"Mode {mode} rendered blank frame"
+        assert len(sim.sound.events) > 0, f"Mode {mode} emitted no audio events over 4s"
+
+
+def test_generate_satisfying_media_video_and_wav(tmp_path: Path):
+    import wave
+    from backend.satisfying_bg import generate_satisfying_media
+
+    vid_out = tmp_path / "sat_battle.mp4"
+    aud_out = tmp_path / "sat_battle.wav"
+    mode_used, out_v, out_a = generate_satisfying_media(
+        mode="battle",
+        width=360,
+        height=320,
+        duration=1.5,
+        video_out=vid_out,
+        audio_out=aud_out,
+        fps=30,
+        ffmpeg_exe=get_ffmpeg_exe(),
+        seed=11,
+    )
+    assert mode_used == "battle"
+    assert out_v.exists() and out_v.stat().st_size > 4000
+    assert out_a is not None and out_a.exists()
+    with wave.open(str(out_a), "rb") as wf:
+        assert wf.getnchannels() == 2
+        assert wf.getframerate() == 48000
+        assert wf.getnframes() >= 48000
+
+
+def test_satisfying_split_screen_e2e_render_and_health(tmp_path: Path):
+    import cv2
+
+    client = TestClient(app)
+    h = client.get("/api/health").json()
+    assert "satisfying_modes" in h
+    assert len(h["satisfying_modes"]) == 9
+
+    src = _create_synthetic_video(tmp_path / "src_sat.mp4", duration=3.0)
+    cues = [
+        TranscriptCue(
+            start=0.2,
+            end=2.2,
+            text="Смотри до конца этот трюк",
+            words=[
+                WordTiming(start=0.2, end=0.7, word="Смотри"),
+                WordTiming(start=0.7, end=1.1, word="до"),
+                WordTiming(start=1.1, end=1.6, word="конца"),
+                WordTiming(start=1.6, end=2.2, word="трюк"),
+            ],
+        )
+    ]
+
+    out_50 = tmp_path / "short_sat_rings.mp4"
+    meta_out: dict = {}
+    uniq = UniqualizationOptions(
+        enabled=True,
+        preset="soft",
+        satisfying_bg="rings",
+        satisfying_split="50_50",
+        satisfying_audio=True,
+        satisfying_audio_db=-16.0,
+    )
+    dur = render_short_video(
+        source_path=src,
+        clips=[RenderClipInput(start=0.0, end=2.2)],
+        output_path=out_50,
+        aspect_ratio="9:16",
+        crop_mode="smart",
+        burn_subtitles=True,
+        subtitle_style="hormozi",
+        subtitle_position="center",
+        uniqualization=uniq,
+        transcript=cues,
+        meta_out=meta_out,
+    )
+    assert out_50.exists() and out_50.stat().st_size > 25_000
+    assert 1.8 <= dur <= 2.4
+    assert meta_out.get("satisfying_mode_used") == "rings"
+    # Verify exact 1080x1920 vertical output
+    cap = cv2.VideoCapture(str(out_50))
+    assert cap.isOpened()
+    assert int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) == 1080
+    assert int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) == 1920
+    cap.release()
+    # Verify ALL temporary files cleaned up
+    assert not out_50.with_suffix(".sat.mp4").exists()
+    assert not out_50.with_suffix(".sat.wav").exists()
+    assert not out_50.with_suffix(".ffscript").exists()
+    assert not out_50.with_suffix(".ass").exists()
+
+    # Also test 58_42 split with preset='off' + satisfying_bg='race' (independent of color/pitch uniq)
+    out_58 = tmp_path / "short_sat_race.mp4"
+    meta_58: dict = {}
+    uniq_only_sat = UniqualizationOptions(
+        enabled=False,
+        preset="off",
+        satisfying_bg="race",
+        satisfying_split="58_42",
+        satisfying_audio=True,
+    )
+    dur2 = render_short_video(
+        source_path=src,
+        clips=[RenderClipInput(start=0.0, end=1.8)],
+        output_path=out_58,
+        aspect_ratio="9:16",
+        crop_mode="crop",
+        burn_subtitles=False,
+        uniqualization=uniq_only_sat,
+        meta_out=meta_58,
+    )
+    assert out_58.exists() and out_58.stat().st_size > 20_000
+    assert 1.5 <= dur2 <= 2.1
+    assert meta_58.get("satisfying_mode_used") == "race"
