@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
+from .cancel_registry import CANCEL_REGISTRY, JobCancelledError
 from .models import (
     SUPPORTED_SUBTITLE_FONTS,
     RenderClipInput,
@@ -838,6 +839,7 @@ def render_short_video(
     clip_sources: Optional[list[tuple[Path, float, float]]] = None,
     progress_cb: Optional[Callable[[int, str], None]] = None,
     meta_out: Optional[dict] = None,
+    cancel_key: Optional[str] = None,
 ) -> float:
     """
     Full studio FFmpeg render pipeline:
@@ -958,6 +960,7 @@ def render_short_video(
                 ffmpeg_exe=ffmpeg_exe,
                 encoder_args=None,
                 progress_cb=progress_cb,
+                cancel_key=cancel_key,
             )
             if meta_out is not None:
                 meta_out["satisfying_mode_used"] = resolved_sat_mode
@@ -1365,6 +1368,9 @@ def render_short_video(
                 else:
                     progress_cb(encode_start_pct, f"Кодирование видео ({enc_tag})...")
 
+            if cancel_key and CANCEL_REGISTRY.is_cancelled(cancel_key):
+                raise JobCancelledError("Рендер отменён пользователем.")
+
             proc = subprocess.Popen(
                 run_cmd,
                 stdout=subprocess.DEVNULL,
@@ -1374,8 +1380,9 @@ def render_short_video(
                 errors="replace",
                 bufsize=1,
             )
+            CANCEL_REGISTRY.register_process(cancel_key, proc)
 
-            # Watchdog prevents FFmpeg from ever hanging indefinitely on a stalled GPU/filtergraph
+            # Watchdog prevents FFmpeg from ever hanging indefinitely or ignoring cancellation
             watch_stop = threading.Event()
             max_total_s = max(180.0, output_duration * 6.0 + 90.0)
             stall_limit_s = 90.0
@@ -1383,11 +1390,19 @@ def render_short_video(
                 "start": time.monotonic(),
                 "last_io": time.monotonic(),
                 "killed_reason": None,
+                "cancelled": False,
             }
 
             def _ffmpeg_watchdog() -> None:
-                while not watch_stop.wait(2.0):
+                while not watch_stop.wait(0.6):
                     if proc.poll() is not None:
+                        return
+                    if cancel_key and CANCEL_REGISTRY.is_cancelled(cancel_key):
+                        watch_state["cancelled"] = True
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
                         return
                     now = time.monotonic()
                     if now - watch_state["last_io"] > stall_limit_s:
@@ -1439,12 +1454,20 @@ def render_short_video(
                 stderr_tail.append("FFmpeg завершён принудительно по таймауту.")
             finally:
                 watch_stop.set()
+                CANCEL_REGISTRY.unregister_process(cancel_key, proc)
                 if proc.poll() is None:
                     try:
                         proc.kill()
                         proc.wait(timeout=3)
                     except Exception:
                         pass
+
+            if watch_state["cancelled"] or (cancel_key and CANCEL_REGISTRY.is_cancelled(cancel_key)):
+                try:
+                    output_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise JobCancelledError("Рендер отменён пользователем.")
 
             if watch_state["killed_reason"]:
                 stderr_tail.append(watch_state["killed_reason"])

@@ -122,6 +122,10 @@ class ShortPack(BaseModel):
     viral_metrics: Optional[ViralMetrics] = None
 
 
+PacingMode = Literal["story", "montage"]
+AnalysisMode = Literal["auto", "ai", "local_llm", "local"]
+
+
 class ScoreRequest(BaseModel):
     video: VideoMeta
     short_title: str = ""
@@ -132,20 +136,25 @@ class ScoreRequest(BaseModel):
     remove_silence: bool = False
     crop_mode: str = "smart"
     aspect_ratio: str = "9:16"
-    mode: Literal["auto", "ai", "local"] = "auto"
+    mode: AnalysisMode = "auto"
     gemini_api_key: Optional[str] = None
     gemini_model: str = DEFAULT_GEMINI_MODEL
+    local_llm_url: Optional[str] = None
+    local_llm_model: Optional[str] = None
 
 
 class AnalyzeRequest(BaseModel):
     url: str
     target_duration: int = Field(default=55, ge=15, le=60)
-    mode: Literal["auto", "ai", "local"] = "auto"
+    mode: AnalysisMode = "auto"
+    pacing_mode: PacingMode = "story"
     shorts_count: int = Field(default=1, ge=1, le=5)
     niche_preset: str = "general"
     custom_prompt: Optional[str] = None
     gemini_api_key: Optional[str] = None
     gemini_model: str = DEFAULT_GEMINI_MODEL
+    local_llm_url: Optional[str] = None
+    local_llm_model: Optional[str] = None
     cookies_browser: Optional[str] = None
     proxy_url: Optional[str] = None
 
@@ -169,7 +178,7 @@ class VideoMeta(BaseModel):
 
 class AnalyzeResponse(BaseModel):
     video: VideoMeta
-    analysis_mode_used: Literal["ai", "local"]
+    analysis_mode_used: Literal["ai", "local_llm", "local"]
     notice: Optional[str] = None
     short_title: str
     overall_summary: str
@@ -189,12 +198,15 @@ class TranscribeRequest(BaseModel):
     language: Optional[str] = None
     reanalyze: bool = True
     target_duration: int = Field(default=55, ge=15, le=60)
-    mode: Literal["auto", "ai", "local"] = "auto"
+    mode: AnalysisMode = "auto"
+    pacing_mode: PacingMode = "story"
     shorts_count: int = Field(default=1, ge=1, le=5)
     niche_preset: str = "general"
     custom_prompt: Optional[str] = None
     gemini_api_key: Optional[str] = None
     gemini_model: str = DEFAULT_GEMINI_MODEL
+    local_llm_url: Optional[str] = None
+    local_llm_model: Optional[str] = None
     cookies_browser: Optional[str] = None
     proxy_url: Optional[str] = None
 
@@ -353,7 +365,7 @@ class RenderJob(BaseModel):
     job_id: str
     batch_id: Optional[str] = None
     pack_id: Optional[str] = None
-    status: Literal["queued", "downloading", "rendering", "done", "error"]
+    status: Literal["queued", "downloading", "rendering", "done", "error", "cancelled"]
     progress: int = Field(default=0, ge=0, le=100)
     stage: str = "Ожидание..."
     error: Optional[str] = None
@@ -376,7 +388,29 @@ class RenderJob(BaseModel):
     hashtags: list[str] = Field(default_factory=list)
     pinned_comment: str = ""
     viral_metrics: Optional[ViralMetrics] = None
+    can_rebuild: bool = False
     created_at: str = ""
+
+
+class RebuildJobRequest(BaseModel):
+    short_title: Optional[str] = None
+    satisfying_bg: Optional[SatisfyingBgMode] = None
+    subtitle_style: Optional[SubtitleStyle] = None
+    subtitle_accent_color: Optional[str] = None
+    crop_mode: Optional[CropMode] = None
+
+
+class StorageBucketStats(BaseModel):
+    file_count: int
+    total_bytes: int
+    total_mb: float
+
+
+class StorageStats(BaseModel):
+    cache: StorageBucketStats
+    uploads: StorageBucketStats
+    outputs: StorageBucketStats
+    total_mb: float
 
 
 class BatchRenderResponse(BaseModel):
@@ -429,11 +463,14 @@ class BatchQueueRequest(BaseModel):
     min_viral_score: int = Field(default=75, ge=0, le=100)
     target_duration: int = Field(default=55, ge=15, le=60)
     shorts_count: int = Field(default=2, ge=1, le=5)
-    mode: Literal["auto", "ai", "local"] = "auto"
+    mode: AnalysisMode = "auto"
+    pacing_mode: PacingMode = "story"
     niche_preset: str = "general"
     custom_prompt: Optional[str] = None
     gemini_api_key: Optional[str] = None
     gemini_model: str = DEFAULT_GEMINI_MODEL
+    local_llm_url: Optional[str] = None
+    local_llm_model: Optional[str] = None
     cookies_browser: Optional[str] = None
     proxy_url: Optional[str] = None
     aspect_ratio: Literal["9:16", "16:9"] = "9:16"
@@ -491,7 +528,7 @@ class QueueVideoItem(BaseModel):
 
 class BatchQueueJob(BaseModel):
     queue_id: str
-    status: Literal["queued", "running", "done", "error"]
+    status: Literal["queued", "running", "done", "error", "cancelled"]
     min_viral_score: int = 75
     total_urls: int = 0
     processed_urls: int = 0
@@ -508,12 +545,15 @@ AutopilotStyle = Literal["auto", "physics", "clean"]
 class AutopilotRequest(BaseModel):
     url: str
     style: AutopilotStyle = "auto"
+    pacing_mode: PacingMode = "story"
     shorts_count: int = Field(default=3, ge=1, le=5)
     target_duration: int = Field(default=45, ge=20, le=60)
     niche_preset: str = "general"
-    mode: Literal["auto", "ai", "local"] = "auto"
+    mode: AnalysisMode = "auto"
     gemini_api_key: Optional[str] = None
     gemini_model: str = DEFAULT_GEMINI_MODEL
+    local_llm_url: Optional[str] = None
+    local_llm_model: Optional[str] = None
     cookies_browser: Optional[str] = None
     proxy_url: Optional[str] = None
     music_file: Optional[str] = None
@@ -528,7 +568,7 @@ class AutopilotItem(BaseModel):
     style_badge: str = ""
     satisfying_mode: Optional[str] = None
     crop_mode: str = "smart"
-    status: Literal["queued", "downloading", "rendering", "done", "error"] = "queued"
+    status: Literal["queued", "downloading", "rendering", "done", "error", "cancelled"] = "queued"
     progress: int = 0
     stage: str = "В очереди..."
     output_url: Optional[str] = None
@@ -540,15 +580,17 @@ class AutopilotItem(BaseModel):
     hashtags: list[str] = Field(default_factory=list)
     pinned_comment: str = ""
     viral_metrics: Optional[ViralMetrics] = None
+    can_rebuild: bool = True
     error: Optional[str] = None
 
 
 class AutopilotRun(BaseModel):
     run_id: str
-    status: Literal["queued", "analyzing", "rendering", "done", "error"]
+    status: Literal["queued", "analyzing", "rendering", "done", "error", "cancelled"]
     progress: int = 0
     stage: str = "Запуск автопилота..."
     style: AutopilotStyle = "auto"
+    pacing_mode: PacingMode = "story"
     detected_scene: str = ""
     video: Optional[VideoMeta] = None
     analysis: Optional[AnalyzeResponse] = None

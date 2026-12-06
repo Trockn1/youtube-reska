@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ClipPulse — Автопилот Shorts из YouTube и видео</title>
-  <link rel="stylesheet" href="/styles.css?v=2.8" />
+  <link rel="stylesheet" href="/styles.css?v=2.9" />
 </head>
 <body>
   <div class="bg-glow bg-glow-1"></div>
@@ -19,7 +19,7 @@
             </svg>
           </div>
           <div>
-            <div class="brand-name">ClipPulse <span class="ver-tag">2.4</span></div>
+            <div class="brand-name">ClipPulse <span class="ver-tag">2.5</span></div>
             <div class="brand-sub">Готовые Shorts из YouTube и видео</div>
           </div>
         </div>
@@ -171,6 +171,14 @@
               </select>
             </label>
 
+            <label class="inline-select" title="Цельная сцена — связный сюжет без рваных прыжков; Нарезка — склейка 2–3 ярких моментов">
+              <span>Подача</span>
+              <select id="pacingModeSelect">
+                <option value="story" selected>📖 Цельная сцена</option>
+                <option value="montage">⚡ Нарезка 2–3 моментов</option>
+              </select>
+            </label>
+
             <label class="inline-select manual-only-ctrl hidden">
               <span>Ниша</span>
               <select id="nichePreset">
@@ -187,9 +195,10 @@
             <label class="inline-select manual-only-ctrl hidden">
               <span>Анализ</span>
               <select id="analysisMode">
-                <option value="auto" selected>Авто (бесплатно / ИИ)</option>
+                <option value="auto" selected>Авто (ИИ / Ollama / Локально)</option>
+                <option value="local_llm">🤖 Локальный ИИ (Ollama / LM Studio)</option>
                 <option value="ai">ИИ (Gemini 4)</option>
-                <option value="local">Локально (бесплатно)</option>
+                <option value="local">Локально (без ИИ)</option>
               </select>
             </label>
 
@@ -259,7 +268,10 @@
         </div>
         <div class="progress-top">
           <span id="autopilotStageText">Запуск автопилота...</span>
-          <strong id="autopilotPercentText">5%</strong>
+          <div class="progress-top-right">
+            <strong id="autopilotPercentText">5%</strong>
+            <button id="cancelAutopilotBtn" type="button" class="btn-cancel-pill" title="Остановить загрузку и сборку">⏹ Отменить</button>
+          </div>
         </div>
         <div class="progress-track">
           <div id="autopilotProgressFill" class="progress-fill" style="width: 5%"></div>
@@ -278,6 +290,7 @@
           <p id="queueSummaryText" class="panel-sub">Запуск обработки ссылок...</p>
         </div>
         <div class="queue-dash-actions">
+          <button id="cancelQueueBtn" type="button" class="btn-cancel-pill hidden">⏹ Отменить</button>
           <button id="downloadQueueZipBtn" type="button" class="btn btn-sm btn-success hidden">📦 Скачать все лучшие (ZIP)</button>
           <button id="closeQueueBtn" type="button" class="btn btn-sm btn-ghost">Скрыть</button>
         </div>
@@ -951,7 +964,10 @@
           <div id="renderProgressBox" class="progress-box hidden">
             <div class="progress-top">
               <span id="renderStageText">Подготовка...</span>
-              <strong id="renderPercentText">0%</strong>
+              <div class="progress-top-right">
+                <strong id="renderPercentText">0%</strong>
+                <button id="cancelRenderBtn" type="button" class="btn-cancel-pill" title="Остановить рендер">⏹ Отменить</button>
+              </div>
             </div>
             <div class="progress-track">
               <div id="renderProgressFill" class="progress-fill" style="width: 0%"></div>
@@ -1015,6 +1031,8 @@
             </select>
           </label>
           <span id="historyCount" class="muted">0 роликов</span>
+          <button id="openOutputsFolderBtn" type="button" class="btn btn-sm btn-ghost" title="Открыть папку data/outputs в Проводнике">📂 Папка</button>
+          <button id="pruneOldOutputsBtn" type="button" class="btn btn-sm btn-ghost hidden" title="Оставить 5 самых новых роликов и освободить место">🧹 Очистить старые</button>
           <button id="exportHistoryZipBtn" type="button" class="btn btn-sm btn-secondary hidden">📦 Скачать всё в ZIP</button>
         </div>
       </div>
@@ -1034,12 +1052,35 @@
       </div>
       <div class="modal-body">
         <p class="modal-desc">
-          Без ключа программа работает в <strong>локальном режиме</strong> (по YouTube Heatmap и тексту субтитров).
-          С API-ключом <strong>Google Gemini 4</strong> ИИ сам выбирает лучшие хуки, сюжетные связки и пакеты шортсов.
+          Без ключей программа работает <strong>полностью бесплатно</strong> (по Heatmap, аудио-пикам и субтитрам).
+          Для смыслового ИИ-монтажа можно подключить бесплатный <strong>Ollama / LM Studio</strong> на вашем ПК или облачный <strong>Google Gemini 4</strong>.
         </p>
 
+        <!-- Free Local AI (Ollama / LM Studio) -->
+        <div class="local-llm-card">
+          <div class="local-llm-head">
+            <strong>🤖 Бесплатный локальный ИИ (Ollama / LM Studio)</strong>
+            <div class="local-llm-presets">
+              <button type="button" class="mini-chip" id="presetOllamaBtn">Ollama (11434)</button>
+              <button type="button" class="mini-chip" id="presetLmStudioBtn">LM Studio (1234)</button>
+              <button type="button" class="mini-chip" id="presetLocalLlmOffBtn">Выкл</button>
+            </div>
+          </div>
+          <div class="secret-input-wrap">
+            <input id="localLlmUrlInput" type="text" placeholder="http://127.0.0.1:11434/v1 (оставьте пустым, чтобы выключить)" autocomplete="off" />
+            <button id="probeLocalLlmBtn" type="button" class="btn btn-sm btn-secondary">🔍 Найти модели</button>
+          </div>
+          <div class="local-llm-model-row">
+            <select id="localLlmModelSelect">
+              <option value="">Автовыбор первой модели</option>
+            </select>
+            <input id="localLlmModelCustom" type="text" placeholder="или имя модели (напр. qwen2.5:7b)" autocomplete="off" />
+          </div>
+          <small id="localLlmStatus" class="field-hint">Нажмите «Найти модели», если запущен Ollama или LM Studio.</small>
+        </div>
+
         <div class="field-group">
-          <label for="geminiKeyInput">Gemini API Key</label>
+          <label for="geminiKeyInput">Gemini API Key (облачный ИИ, опционально)</label>
           <div class="secret-input-wrap">
             <input id="geminiKeyInput" type="password" placeholder="AIza..." autocomplete="off" />
             <button id="toggleKeyVisibility" type="button" class="btn btn-sm btn-ghost">Показать</button>
@@ -1081,12 +1122,32 @@
           <input id="proxyUrlInput" type="text" placeholder="http://user:pass@host:port или socks5://..." autocomplete="off" />
         </div>
 
-        <div class="cache-modal-box">
-          <div>
-            <strong>Локальный кэш видео и сегментов</strong>
-            <small id="modalCacheInfo">0 файлов • 0 МБ (автоочистка > 2 ГБ / 7 дн.)</small>
+        <!-- Storage Control (Cache, Uploads, Outputs) -->
+        <div class="storage-modal-panel">
+          <div class="cache-modal-box">
+            <div>
+              <strong>💾 Кэш YouTube</strong>
+              <small id="modalCacheInfo">0 файлов • 0 МБ (автоочистка > 2 ГБ / 7 дн.)</small>
+            </div>
+            <button id="modalClearCacheBtn" type="button" class="btn btn-sm btn-secondary">Очистить</button>
           </div>
-          <button id="modalClearCacheBtn" type="button" class="btn btn-sm btn-secondary">Очистить</button>
+          <div class="cache-modal-box">
+            <div>
+              <strong>📁 Загруженные с диска видео</strong>
+              <small id="modalUploadsInfo">0 файлов • 0 МБ (автоочистка > 24 ч)</small>
+            </div>
+            <button id="modalClearUploadsBtn" type="button" class="btn btn-sm btn-secondary">Очистить</button>
+          </div>
+          <div class="cache-modal-box">
+            <div>
+              <strong>🎬 Готовые Shorts</strong>
+              <small id="modalOutputsInfo">0 файлов • 0 МБ</small>
+            </div>
+            <div class="storage-box-btns">
+              <button id="modalOpenFolderBtn" type="button" class="btn btn-sm btn-ghost">📂 Папка</button>
+              <button id="modalPruneOutputsBtn" type="button" class="btn btn-sm btn-secondary">Оставить 5</button>
+            </div>
+          </div>
         </div>
       </div>
       <div class="modal-footer">
@@ -1097,6 +1158,6 @@
   </div>
 
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
-  <script src="/app.js?v=2.8"></script>
+  <script src="/app.js?v=2.9"></script>
 </body>
 </html>

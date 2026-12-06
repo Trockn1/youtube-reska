@@ -4,12 +4,15 @@ import asyncio
 import io
 import json
 import os
+import platform
 import re
 import shutil
+import subprocess
 import threading
 import time
 import uuid
 import zipfile
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -20,7 +23,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from .analyzer import analyze_video, compute_local_viral_metrics, score_short_cut
+from .analyzer import (
+    _build_hook_short_title,
+    analyze_video,
+    compute_local_viral_metrics,
+    probe_local_llm,
+    score_short_cut,
+)
+from .cancel_registry import CANCEL_REGISTRY, JobCancelledError
 from .models import (
     DEFAULT_GEMINI_MODEL,
     NICHE_PRESETS,
@@ -43,12 +53,15 @@ from .models import (
     ExportZipRequest,
     QueuePackResult,
     QueueVideoItem,
+    RebuildJobRequest,
     RegenerateCoverRequest,
     RenderClipInput,
     RenderJob,
     RenderRequest,
     SaveProfileRequest,
     ScoreRequest,
+    StorageBucketStats,
+    StorageStats,
     TranscribeJob,
     TranscribeRequest,
     UniqualizationOptions,
@@ -63,13 +76,15 @@ from .renderer import (
     render_short_video,
 )
 from .satisfying_bg import ALL_SATISFYING_MODE_IDS, SATISFYING_MODES
-from .whisper_service import is_whisper_available, transcribe_media
+from .silence_service import detect_audio_energy_peaks
+from .whisper_service import is_whisper_available, transcribe_clip_segments, transcribe_media
 from .youtube_service import (
     clear_cache,
     download_audio_cached,
     download_clips_media,
     fetch_video_bundle,
     get_cache_stats,
+    get_ffmpeg_exe,
     get_ffmpeg_info,
     inspect_local_video,
 )
@@ -93,14 +108,22 @@ ALLOWED_VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"}
 ALLOWED_MUSIC_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
 ALLOWED_WM_EXTS = {".png", ".webp"}
 
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    _prune_old_uploads(max_age_hours=24.0)
+    yield
+    CANCEL_REGISTRY.kill_all_active()
+
+
 try:
     app = FastAPI(
         title="ClipPulse — YouTube & Local to 1-Min Video Studio",
-        version="2.2.0",
+        version="2.5.0",
+        lifespan=_app_lifespan,
         telemetry={"tracing": False, "metrics": False, "logs": False},
     )
 except TypeError:
-    app = FastAPI(title="ClipPulse — YouTube & Local to 1-Min Video Studio", version="2.2.0")
+    app = FastAPI(title="ClipPulse — YouTube & Local to 1-Min Video Studio", version="2.5.0", lifespan=_app_lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -358,16 +381,54 @@ def _list_asset_files(directory: Path, exts: set[str]) -> list[str]:
     )
 
 
+def _dir_bucket_stats(directory: Path) -> StorageBucketStats:
+    if not directory.exists():
+        return StorageBucketStats(file_count=0, total_bytes=0, total_mb=0.0)
+    files = [p for p in directory.rglob("*") if p.is_file()]
+    total = 0
+    for f in files:
+        try:
+            total += f.stat().st_size
+        except OSError:
+            continue
+    return StorageBucketStats(
+        file_count=len(files),
+        total_bytes=total,
+        total_mb=round(total / (1024 * 1024), 2),
+    )
+
+
+def _prune_old_uploads(max_age_hours: float = 24.0, keep_video_id: Optional[str] = None) -> int:
+    """Automatically remove stale uploaded videos from data/uploads (> max_age_hours) to protect disk space."""
+    if not UPLOADS_DIR.exists():
+        return 0
+    cutoff = time.time() - max(1.0, float(max_age_hours)) * 3600.0
+    removed = 0
+    for p in UPLOADS_DIR.iterdir():
+        if not p.is_file():
+            continue
+        if keep_video_id and p.stem.startswith(keep_video_id):
+            continue
+        try:
+            if p.stat().st_mtime < cutoff:
+                p.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def _load_saved_history() -> list[RenderJob]:
     items: list[RenderJob] = []
     for meta_file in OUTPUT_DIR.glob("*.json"):
-        if meta_file.name.startswith("autopilot_"):
+        if meta_file.name.startswith("autopilot_") or meta_file.name.endswith(".req.json"):
             continue
         try:
             data = json.loads(meta_file.read_text(encoding="utf-8"))
             job = RenderJob(**data)
             mp4 = OUTPUT_DIR / f"{job.job_id}.mp4"
             if mp4.exists():
+                job.can_rebuild = (OUTPUT_DIR / f"{job.job_id}.req.json").exists()
                 items.append(job)
         except Exception:
             continue
@@ -380,9 +441,16 @@ def health() -> dict:
     ffmpeg_exe, ffmpeg_source = get_ffmpeg_info()
     encoder_name, _ = detect_best_video_encoder(ffmpeg_exe)
     cache = get_cache_stats(CACHE_DIR)
+    storage = StorageStats(
+        cache=_dir_bucket_stats(CACHE_DIR),
+        uploads=_dir_bucket_stats(UPLOADS_DIR),
+        outputs=_dir_bucket_stats(OUTPUT_DIR),
+        total_mb=0.0,
+    )
+    storage.total_mb = round(storage.cache.total_mb + storage.uploads.total_mb + storage.outputs.total_mb, 2)
     return {
         "status": "ok",
-        "version": "2.2.0",
+        "version": "2.5.0",
         "has_env_gemini_key": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
         "whisper_available": is_whisper_available(),
         "face_tracking_available": is_face_tracking_available(),
@@ -390,6 +458,7 @@ def health() -> dict:
         "detected_encoder": encoder_name,
         "has_cookies_file": COOKIES_FILE.exists() and COOKIES_FILE.stat().st_size > 20,
         "cache": cache.model_dump(),
+        "storage": storage.model_dump(),
         "default_gemini_model": DEFAULT_GEMINI_MODEL,
         "supported_gemini_models": SUPPORTED_GEMINI_MODELS,
         "supported_subtitle_fonts": SUPPORTED_SUBTITLE_FONTS,
@@ -399,6 +468,96 @@ def health() -> dict:
         "music_files": _list_asset_files(MUSIC_DIR, ALLOWED_MUSIC_EXTS),
         "watermark_files": _list_asset_files(WATERMARK_DIR, ALLOWED_WM_EXTS),
     }
+
+
+@app.get("/api/llm/local/status")
+async def api_local_llm_status(url: Optional[str] = Query(default=None)) -> dict:
+    return await probe_local_llm(url)
+
+
+@app.get("/api/storage", response_model=StorageStats)
+def api_storage_stats() -> StorageStats:
+    c = _dir_bucket_stats(CACHE_DIR)
+    u = _dir_bucket_stats(UPLOADS_DIR)
+    o = _dir_bucket_stats(OUTPUT_DIR)
+    return StorageStats(
+        cache=c,
+        uploads=u,
+        outputs=o,
+        total_mb=round(c.total_mb + u.total_mb + o.total_mb, 2),
+    )
+
+
+@app.delete("/api/uploads")
+def api_clear_uploads() -> dict:
+    removed = 0
+    freed = 0
+    if UPLOADS_DIR.exists():
+        for p in UPLOADS_DIR.iterdir():
+            if p.is_file():
+                try:
+                    freed += p.stat().st_size
+                    p.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+    return {"cleared": True, "removed_files": removed, "freed_mb": round(freed / (1024 * 1024), 2)}
+
+
+@app.delete("/api/outputs/old")
+def api_prune_old_outputs(keep_latest: int = Query(default=5, ge=0, le=100)) -> dict:
+    history = _load_saved_history()
+    to_remove = history[keep_latest:]
+    removed_jobs = 0
+    freed = 0
+    for job in to_remove:
+        safe = _safe_id(job.job_id)
+        for p in (
+            OUTPUT_DIR / f"{safe}.mp4",
+            OUTPUT_DIR / f"{safe}.json",
+            OUTPUT_DIR / f"{safe}.req.json",
+            OUTPUT_DIR / f"{safe}_cover.jpg",
+            OUTPUT_DIR / f"{safe}.srt",
+        ):
+            if p.exists():
+                try:
+                    freed += p.stat().st_size
+                    p.unlink()
+                except OSError:
+                    pass
+        with JOBS_LOCK:
+            JOBS.pop(safe, None)
+        removed_jobs += 1
+    # Also prune old autopilot session snapshots (> 15 newest)
+    auto_files = sorted(OUTPUT_DIR.glob("autopilot_*.json"), key=lambda f: f.stat().st_mtime, reverse=True)
+    for old_auto in auto_files[15:]:
+        try:
+            freed += old_auto.stat().st_size
+            old_auto.unlink()
+        except OSError:
+            pass
+    return {
+        "pruned_jobs": removed_jobs,
+        "kept": min(len(history), keep_latest),
+        "freed_mb": round(freed / (1024 * 1024), 2),
+    }
+
+
+@app.post("/api/outputs/open-folder")
+def api_open_outputs_folder() -> dict:
+    folder = OUTPUT_DIR.resolve()
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        sys_name = platform.system()
+        if sys_name == "Windows" and hasattr(os, "startfile"):
+            os.startfile(str(folder))  # type: ignore[attr-defined]
+        elif sys_name == "Darwin":
+            subprocess.Popen(["open", str(folder)])
+        else:
+            subprocess.Popen(["xdg-open", str(folder)])
+        return {"opened": True, "path": str(folder)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Не удалось открыть папку: {exc}") from exc
 
 
 @app.get("/api/cache", response_model=CacheStats)
@@ -502,11 +661,15 @@ async def api_upload_local_video(
     target_duration: int = Form(default=55),
     shorts_count: int = Form(default=1),
     mode: str = Form(default="auto"),
+    pacing_mode: str = Form(default="story"),
     niche_preset: str = Form(default="general"),
     custom_prompt: Optional[str] = Form(default=None),
     gemini_api_key: Optional[str] = Form(default=None),
     gemini_model: str = Form(default=DEFAULT_GEMINI_MODEL),
+    local_llm_url: Optional[str] = Form(default=None),
+    local_llm_model: Optional[str] = Form(default=None),
 ) -> AnalyzeResponse:
+    _prune_old_uploads(max_age_hours=24.0)
     orig_name = Path(file.filename or "local_video.mp4")
     ext = orig_name.suffix.lower()
     if ext not in ALLOWED_VIDEO_EXTS:
@@ -527,21 +690,37 @@ async def api_upload_local_video(
             media_path.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=f"Не удалось обработать локальный файл: {exc}") from exc
 
+    # Detect audio-energy peaks so even uncaptioned local recordings highlight loud/emotional moments!
+    energy_hm = []
+    if video.duration > 15.0:
+        energy_hm = await asyncio.to_thread(detect_audio_energy_peaks, get_ffmpeg_exe(), media_path, video.duration)
+        if energy_hm:
+            video.has_heatmap = True
+
+    safe_mode = mode if mode in ("auto", "ai", "local_llm", "local") else "auto"
+    safe_pacing = pacing_mode if pacing_mode in ("story", "montage") else "story"
     mode_used, notice, short_title, summary, clips, shorts = await analyze_video(
         video=video,
         transcript=[],
-        heatmap=[],
+        heatmap=energy_hm,
         chapters=[],
         target_duration=max(15, min(60, target_duration)),
-        mode=mode if mode in ("auto", "ai", "local") else "auto",
+        mode=safe_mode,
         shorts_count=max(1, min(5, shorts_count)),
         niche_preset=niche_preset,
         custom_prompt=custom_prompt,
         gemini_api_key=gemini_api_key,
         gemini_model=gemini_model,
+        local_llm_url=local_llm_url,
+        local_llm_model=local_llm_model,
+        pacing_mode=safe_pacing,
     )
 
-    hint = "Локальный файл загружен! Нажмите «Распознать (Whisper)», чтобы получить точные субтитры и умный подбор хайлайтов по речи."
+    hint = (
+        "Аудио-пики определены автоматически! Нажмите «Распознать (Whisper)» для пословных субтитров."
+        if energy_hm
+        else "Локальный файл загружен! Нажмите «Распознать (Whisper)», чтобы получить точные субтитры и умный подбор хайлайтов по речи."
+    )
     combined_notice = f"{notice} • {hint}" if notice else hint
 
     return AnalyzeResponse(
@@ -552,7 +731,7 @@ async def api_upload_local_video(
         overall_summary=summary,
         clips=clips,
         shorts=shorts,
-        heatmap=[],
+        heatmap=energy_hm,
         chapters=[],
         transcript=[],
         whisper_available=is_whisper_available(),
@@ -607,6 +786,9 @@ async def api_analyze(req: AnalyzeRequest) -> AnalyzeResponse:
         custom_prompt=req.custom_prompt,
         gemini_api_key=req.gemini_api_key,
         gemini_model=req.gemini_model,
+        local_llm_url=req.local_llm_url,
+        local_llm_model=req.local_llm_model,
+        pacing_mode=req.pacing_mode,
     )
 
     return AnalyzeResponse(
@@ -639,6 +821,8 @@ async def api_score_short(req: ScoreRequest) -> ViralMetrics:
         mode=req.mode,
         gemini_api_key=req.gemini_api_key,
         gemini_model=req.gemini_model,
+        local_llm_url=req.local_llm_url,
+        local_llm_model=req.local_llm_model,
     )
 
 
@@ -722,6 +906,9 @@ def _run_transcribe_pipeline(job_id: str, req: TranscribeRequest) -> None:
                     custom_prompt=req.custom_prompt,
                     gemini_api_key=req.gemini_api_key,
                     gemini_model=req.gemini_model,
+                    local_llm_url=req.local_llm_url,
+                    local_llm_model=req.local_llm_model,
+                    pacing_mode=req.pacing_mode,
                 )
             )
             analysis_resp = AnalyzeResponse(
@@ -819,8 +1006,17 @@ def _run_render_pipeline(
     req: RenderRequest,
     preloaded_sources: Optional[list[tuple[Path, float, float]]] = None,
 ) -> None:
+    if CANCEL_REGISTRY.is_cancelled(job_id):
+        _update_job(job_id, status="cancelled", stage="Отменено пользователем.")
+        CANCEL_REGISTRY.cleanup(job_id)
+        return
+
     with RENDER_SEMAPHORE:
+        output_path = OUTPUT_DIR / f"{job_id}.mp4"
         try:
+            if CANCEL_REGISTRY.is_cancelled(job_id):
+                raise JobCancelledError("Задача отменена до начала рендера.")
+
             valid_clips = [c for c in req.clips if c.end > c.start + 0.3]
             _update_job(job_id, status="downloading", progress=5, stage="Подготовка медиафайлов...")
 
@@ -848,7 +1044,11 @@ def _run_render_pipeline(
                     cookies_browser=req.cookies_browser,
                     proxy_url=req.proxy_url,
                     cookies_file=COOKIES_FILE if COOKIES_FILE.exists() else None,
+                    cancel_key=job_id,
                 )
+
+            if CANCEL_REGISTRY.is_cancelled(job_id):
+                raise JobCancelledError("Отменено пользователем.")
 
             music_path = None
             if req.music_file:
@@ -863,7 +1063,6 @@ def _run_render_pipeline(
                     wm_path = cand_wm
 
             _update_job(job_id, status="rendering", progress=50, stage="Запуск FFmpeg рендера...")
-            output_path = OUTPUT_DIR / f"{job_id}.mp4"
 
             def render_progress(pct: int, msg: str) -> None:
                 _update_job(job_id, status="rendering", progress=pct, stage=msg)
@@ -903,7 +1102,11 @@ def _run_render_pipeline(
                 clip_sources=clip_sources,
                 progress_cb=render_progress,
                 meta_out=meta_out,
+                cancel_key=job_id,
             )
+
+            if CANCEL_REGISTRY.is_cancelled(job_id):
+                raise JobCancelledError("Отменено пользователем.")
 
             _update_job(job_id, status="rendering", progress=97, stage="Генерация обложки и SRT...")
             cover_path = OUTPUT_DIR / f"{job_id}_cover.jpg"
@@ -927,6 +1130,13 @@ def _run_render_pipeline(
                     (OUTPUT_DIR / f"{job_id}.srt").write_text(srt_content, encoding="utf-8")
                     srt_url = f"/api/videos/{job_id}.srt"
 
+            # Save quick-rebuild recipe so user can swap physics/title in 1 click directly on any card!
+            req_path = OUTPUT_DIR / f"{job_id}.req.json"
+            try:
+                req_path.write_text(req.model_dump_json(), encoding="utf-8")
+            except Exception:
+                pass
+
             filename = _safe_filename(req.short_title or req.video_title, fallback=f"short_{job_id}")
             _update_job(
                 job_id,
@@ -940,12 +1150,19 @@ def _run_render_pipeline(
                 duration=final_dur,
                 encoder_used=meta_out.get("encoder_used"),
                 satisfying_mode=meta_out.get("satisfying_mode_used"),
+                can_rebuild=req_path.exists(),
             )
             with JOBS_LOCK:
                 job = JOBS[job_id]
                 meta_path = OUTPUT_DIR / f"{job_id}.json"
                 meta_path.write_text(job.model_dump_json(indent=2), encoding="utf-8")
 
+        except JobCancelledError:
+            try:
+                output_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            _update_job(job_id, status="cancelled", stage="Отменено пользователем.")
         except Exception as exc:
             _update_job(
                 job_id,
@@ -953,6 +1170,8 @@ def _run_render_pipeline(
                 stage="Ошибка при создании видео",
                 error=str(exc),
             )
+        finally:
+            CANCEL_REGISTRY.cleanup(job_id)
 
 
 def _prune_finished_store(store: dict, max_items: int = 150) -> None:
@@ -1188,6 +1407,60 @@ def api_job_status(job_id: str) -> RenderJob:
     raise HTTPException(status_code=404, detail="Задача не найдена.")
 
 
+@app.post("/api/jobs/{job_id}/cancel")
+def api_cancel_job(job_id: str) -> dict:
+    safe = _safe_id(job_id)
+    killed = CANCEL_REGISTRY.cancel(safe)
+    with JOBS_LOCK:
+        job = JOBS.get(safe)
+        if job and job.status not in ("done", "error"):
+            job.status = "cancelled"
+            job.stage = "Отменено пользователем."
+    return {"cancelled": True, "job_id": safe, "killed_processes": killed}
+
+
+@app.post("/api/jobs/{job_id}/rebuild", response_model=RenderJob)
+def api_rebuild_job(job_id: str, patch: RebuildJobRequest) -> RenderJob:
+    """1-click quick rebuild directly from a finished card (swap physics, title, subtitles, or crop in seconds)."""
+    safe = _safe_id(job_id)
+    req_path = OUTPUT_DIR / f"{safe}.req.json"
+    if not req_path.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="Рецепт быстрой пересборки не найден (доступно для роликов, созданных в версии 2.5+).",
+        )
+    try:
+        base_req = RenderRequest.model_validate_json(req_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Не удалось прочитать настройки ролика: {exc}") from exc
+
+    updates: dict = {}
+    uniq_updates: dict = {}
+
+    if patch.short_title is not None and patch.short_title.strip():
+        updates["short_title"] = patch.short_title.strip()[:80]
+    if patch.satisfying_bg is not None:
+        uniq_updates["satisfying_bg"] = patch.satisfying_bg
+        if patch.satisfying_bg == "off":
+            updates["subtitle_position"] = "bottom"
+        else:
+            updates["subtitle_position"] = "center"
+            if base_req.crop_mode == "crop":
+                updates["crop_mode"] = "blur"
+    if patch.subtitle_style is not None:
+        updates["subtitle_style"] = patch.subtitle_style
+    if patch.subtitle_accent_color is not None and patch.subtitle_accent_color.strip():
+        updates["subtitle_accent_color"] = patch.subtitle_accent_color.strip()
+    if patch.crop_mode is not None:
+        updates["crop_mode"] = patch.crop_mode
+
+    if uniq_updates:
+        updates["uniqualization"] = base_req.uniqualization.model_copy(update=uniq_updates)
+
+    new_req = base_req.model_copy(update=updates)
+    return _enqueue_render_job(new_req)
+
+
 @app.get("/api/history", response_model=list[RenderJob])
 def api_history() -> list[RenderJob]:
     return _load_saved_history()
@@ -1198,10 +1471,11 @@ def api_delete_history(job_id: str) -> dict:
     safe = _safe_id(job_id)
     mp4 = OUTPUT_DIR / f"{safe}.mp4"
     meta = OUTPUT_DIR / f"{safe}.json"
+    req_f = OUTPUT_DIR / f"{safe}.req.json"
     cover = OUTPUT_DIR / f"{safe}_cover.jpg"
     srt = OUTPUT_DIR / f"{safe}.srt"
     removed = False
-    for p in (mp4, meta, cover, srt):
+    for p in (mp4, meta, req_f, cover, srt):
         if p.exists():
             p.unlink()
             removed = True
@@ -1427,6 +1701,8 @@ def _run_batch_queue(queue_id: str, req: BatchQueueRequest) -> None:
                 item.title = video.title
                 item.stage = "Оценка виральности (0–100)..."
 
+            if CANCEL_REGISTRY.is_cancelled(queue_id):
+                break
             _, _, _, _, _, packs = asyncio.run(
                 analyze_video(
                     video=video,
@@ -1440,6 +1716,9 @@ def _run_batch_queue(queue_id: str, req: BatchQueueRequest) -> None:
                     custom_prompt=req.custom_prompt,
                     gemini_api_key=req.gemini_api_key,
                     gemini_model=req.gemini_model,
+                    local_llm_url=req.local_llm_url,
+                    local_llm_model=req.local_llm_model,
+                    pacing_mode=req.pacing_mode,
                 )
             )
             packs = packs or []
@@ -1506,6 +1785,7 @@ def _run_batch_queue(queue_id: str, req: BatchQueueRequest) -> None:
                         transcript=transcript,
                     )
                     rj = _enqueue_render_job(r_req, batch_id=queue_id, pack_id=pk.pack_id)
+                    CANCEL_REGISTRY.link(queue_id, rj.job_id)
                     pr.job_id = rj.job_id
                     accepted_job_ids.append(rj.job_id)
                 pack_results.append(pr)
@@ -1524,11 +1804,13 @@ def _run_batch_queue(queue_id: str, req: BatchQueueRequest) -> None:
             # Wait for accepted renders of this video to complete before moving to next URL
             if accepted_job_ids:
                 while True:
+                    if CANCEL_REGISTRY.is_cancelled(queue_id):
+                        break
                     all_finished = True
                     with QUEUE_LOCK:
                         _sync_queue_pack_statuses(qjob)
                         for p in item.packs:
-                            if p.job_id and p.status not in ("done", "error"):
+                            if p.job_id and p.status not in ("done", "error", "cancelled"):
                                 all_finished = False
                     if all_finished:
                         break
@@ -1551,7 +1833,8 @@ def _run_batch_queue(queue_id: str, req: BatchQueueRequest) -> None:
 
     with QUEUE_LOCK:
         _sync_queue_pack_statuses(qjob)
-        qjob.status = "done"
+        qjob.status = "cancelled" if CANCEL_REGISTRY.is_cancelled(queue_id) else "done"
+    CANCEL_REGISTRY.cleanup(queue_id)
 
 
 @app.post("/api/queue/batch", response_model=BatchQueueJob)
@@ -1582,6 +1865,17 @@ def api_start_batch_queue(req: BatchQueueRequest) -> BatchQueueJob:
     t = threading.Thread(target=_run_batch_queue, args=(queue_id, req), daemon=True)
     t.start()
     return qjob
+
+
+@app.post("/api/queue/{queue_id}/cancel")
+def api_cancel_batch_queue(queue_id: str) -> dict:
+    safe = _safe_id(queue_id)
+    killed = CANCEL_REGISTRY.cancel(safe)
+    with QUEUE_LOCK:
+        qjob = QUEUE_JOBS.get(safe)
+        if qjob and qjob.status not in ("done", "error"):
+            qjob.status = "cancelled"
+    return {"cancelled": True, "queue_id": safe, "killed_processes": killed}
 
 
 @app.get("/api/queue/{queue_id}", response_model=BatchQueueJob)
@@ -1730,6 +2024,7 @@ def _sync_autopilot_run(run: AutopilotRun) -> None:
     total_pct = 0
     done_cnt = 0
     err_cnt = 0
+    cancel_cnt = 0
     first_err: Optional[str] = None
     for it in run.items:
         if it.job_id:
@@ -1745,11 +2040,14 @@ def _sync_autopilot_run(run: AutopilotRun) -> None:
                 it.download_filename = rj.download_filename
                 it.duration = rj.duration
                 it.error = rj.error
+                it.can_rebuild = rj.can_rebuild
                 if rj.viral_metrics is not None:
                     it.viral_metrics = rj.viral_metrics
         total_pct += it.progress
         if it.status == "done":
             done_cnt += 1
+        elif it.status == "cancelled":
+            cancel_cnt += 1
         elif it.status == "error":
             err_cnt += 1
             if not first_err and it.error:
@@ -1759,13 +2057,19 @@ def _sync_autopilot_run(run: AutopilotRun) -> None:
         avg = total_pct / max(1, len(run.items))
         run.progress = min(99, max(42, int(42 + avg * 0.57)))
         run.stage = f"Сборка готовых Shorts: {done_cnt} из {len(run.items)} готово..."
-        if done_cnt + err_cnt >= len(run.items):
+        if done_cnt + err_cnt + cancel_cnt >= len(run.items):
             run.items.sort(key=lambda x: (x.viral_metrics.overall_score if x.viral_metrics else 0), reverse=True)
-            run.status = "done" if done_cnt > 0 else "error"
-            run.progress = 100
-            if done_cnt > 0:
+            if CANCEL_REGISTRY.is_cancelled(run.run_id) and done_cnt == 0:
+                run.status = "cancelled"
+                run.progress = 100
+                run.stage = "Отменено пользователем."
+            elif done_cnt > 0:
+                run.status = "done"
+                run.progress = 100
                 run.stage = f"Готово! Собрано {done_cnt} роликов — выберите лучшие ниже."
             else:
+                run.status = "error"
+                run.progress = 100
                 run.stage = "Не удалось собрать видео."
                 run.error = first_err or "Все задачи рендера завершились с ошибкой."
             _save_autopilot_run_to_disk(run)
@@ -1785,7 +2089,12 @@ def _run_autopilot_pipeline(
                 for k, v in kwargs.items():
                     setattr(r, k, v)
 
+    def _check_cancel() -> None:
+        if CANCEL_REGISTRY.is_cancelled(run_id):
+            raise JobCancelledError("Автопилот отменён пользователем.")
+
     try:
+        _check_cancel()
         cookies_file = COOKIES_FILE if COOKIES_FILE.exists() else None
         if local_media_path is not None and local_video_id is not None:
             _set_run(status="analyzing", progress=10, stage="Чтение локального видеофайла...")
@@ -1795,6 +2104,11 @@ def _run_autopilot_pipeline(
             transcript = []
             heatmap = []
             chapters = []
+            if video.duration > 15.0:
+                _set_run(progress=16, stage="Поиск эмоциональных аудио-пиков...")
+                heatmap = detect_audio_energy_peaks(get_ffmpeg_exe(), local_media_path, video.duration)
+                if heatmap:
+                    video.has_heatmap = True
         else:
             _set_run(status="analyzing", progress=10, stage="Загрузка видео и чистка субтитров...")
             video, transcript, heatmap, chapters = fetch_video_bundle(
@@ -1804,10 +2118,11 @@ def _run_autopilot_pipeline(
                 cookies_file=cookies_file,
             )
 
-        _set_run(video=video, progress=20, stage="Поиск лучших моментов без интро и мусора...")
+        _check_cancel()
+        _set_run(video=video, progress=20, stage="Поиск лучших сюжетных моментов...")
 
-        # Auto-Whisper on short/medium videos (<= 5 min) that have zero captions so Autopilot still gives Karaoke!
-        if not transcript and video.duration <= 300.0 and is_whisper_available():
+        # Upfront full Whisper ONLY on short videos (<= 3 min) without captions; longer videos use ultra-fast clip-only Whisper below!
+        if not transcript and video.duration <= 180.0 and is_whisper_available():
             try:
                 _set_run(progress=22, stage="Распознавание речи (Whisper) для субтитров...")
                 media_for_w = (
@@ -1820,8 +2135,10 @@ def _run_autopilot_pipeline(
                         cookies_browser=req.cookies_browser,
                         proxy_url=req.proxy_url,
                         cookies_file=cookies_file,
+                        cancel_key=run_id,
                     )
                 )
+                _check_cancel()
                 lang, cues = transcribe_media(media_for_w, model_size="tiny")
                 if cues:
                     transcript = cues
@@ -1829,9 +2146,12 @@ def _run_autopilot_pipeline(
                     video.transcript_language = lang
                     video.transcript_source = "whisper"
                     video.has_word_timings = any(c.words for c in cues)
+            except JobCancelledError:
+                raise
             except Exception:
                 pass
 
+        _check_cancel()
         mode_used, notice, short_title, overall_summary, clips, packs = asyncio.run(
             analyze_video(
                 video=video,
@@ -1844,12 +2164,16 @@ def _run_autopilot_pipeline(
                 niche_preset=req.niche_preset,
                 gemini_api_key=req.gemini_api_key,
                 gemini_model=req.gemini_model,
+                local_llm_url=req.local_llm_url,
+                local_llm_model=req.local_llm_model,
+                pacing_mode=req.pacing_mode,
             )
         )
 
         if not packs:
             raise RuntimeError("Не удалось найти подходящие фрагменты в этом видео.")
 
+        _check_cancel()
         analysis_resp = AnalyzeResponse(
             video=video,
             analysis_mode_used=mode_used,
@@ -1863,9 +2187,8 @@ def _run_autopilot_pipeline(
             transcript=transcript,
             whisper_available=is_whisper_available(),
         )
-        _set_run(analysis=analysis_resp, progress=26, stage="Быстрая загрузка фрагментов (один проход для всех вариантов)...")
+        _set_run(analysis=analysis_resp, progress=26, stage="Быстрая загрузка видео (один проход для всех вариантов)...")
 
-        # Pre-fetch ALL clips across ALL packs ONCE so 3-5 Shorts share the exact same download with zero duplicate yt-dlp calls!
         target_packs = packs[:5]
         pack_clip_inputs: list[list[RenderClipInput]] = [
             [RenderClipInput(start=c.start, end=c.end, title=c.title) for c in pk.clips if c.end > c.start + 0.3]
@@ -1880,7 +2203,7 @@ def _run_autopilot_pipeline(
             flat_clips = [c for c_list in pack_clip_inputs for c in c_list]
             if flat_clips:
                 def _auto_dl_cb(pct: int, msg: str) -> None:
-                    mapped = int(26 + (max(0, min(50, pct)) / 50.0) * 14)
+                    mapped = int(26 + (max(0, min(50, pct)) / 50.0) * 11)
                     _set_run(progress=mapped, stage=msg)
 
                 all_sources = download_clips_media(
@@ -1894,6 +2217,7 @@ def _run_autopilot_pipeline(
                     cookies_browser=req.cookies_browser,
                     proxy_url=req.proxy_url,
                     cookies_file=cookies_file,
+                    cancel_key=run_id,
                 )
                 cursor_s = 0
                 for pi, c_list in enumerate(pack_clip_inputs):
@@ -1901,6 +2225,41 @@ def _run_autopilot_pipeline(
                     preloaded_by_pack[pi] = all_sources[cursor_s : cursor_s + ln]
                     cursor_s += ln
 
+        _check_cancel()
+
+        # Priority 2: Clip-only fast Whisper for videos of ANY length (>3m, 1h, 3h!) that had ZERO YouTube captions!
+        if not transcript and is_whisper_available():
+            clip_entries: list[tuple[Path, float, float, float]] = []
+            for pi, c_list in enumerate(pack_clip_inputs):
+                srcs = preloaded_by_pack[pi] or []
+                for clip_in, (sp, ls, le) in zip(c_list, srcs):
+                    clip_entries.append((sp, ls, le, float(clip_in.start)))
+            if clip_entries:
+                try:
+                    _set_run(progress=36, stage=f"Быстрые субтитры Whisper для {len(clip_entries)} выбранных клипов...")
+                    w_lang, seg_cues = transcribe_clip_segments(
+                        clip_entries=clip_entries,
+                        ffmpeg_exe=get_ffmpeg_exe(),
+                        model_size="tiny",
+                        progress_cb=lambda p, m: _set_run(progress=p, stage=m),
+                        cancel_event=CANCEL_REGISTRY.get_event(run_id),
+                    )
+                    if seg_cues:
+                        transcript = seg_cues
+                        video.has_transcript = True
+                        video.transcript_language = w_lang
+                        video.transcript_source = "whisper"
+                        video.has_word_timings = any(c.words for c in seg_cues)
+                        analysis_resp.transcript = seg_cues
+                        analysis_resp.video = video
+                        # Upgrade generic pack titles with punchy spoken hooks from Whisper transcript!
+                        for pi, pk in enumerate(target_packs):
+                            pk.short_title = _build_hook_short_title(pk.clips, transcript, video, pi)
+                        _set_run(analysis=analysis_resp, video=video)
+                except Exception:
+                    pass
+
+        _check_cancel()
         _set_run(progress=41, stage="Определение типа кадра (лица / анимация / подкаст)...")
 
         # Classify the actual scene framing profile directly on the already-fetched first clip (zero extra download!)
@@ -1986,6 +2345,7 @@ def _run_autopilot_pipeline(
                 pack_id=pk.pack_id,
                 preloaded_sources=preloaded_by_pack[idx],
             )
+            CANCEL_REGISTRY.link(run_id, rj.job_id)
             items.append(
                 AutopilotItem(
                     pack_id=pk.pack_id,
@@ -2012,6 +2372,9 @@ def _run_autopilot_pipeline(
             stage=f"Собираем {len(items)} готовых вариантов Shorts...",
             items=items,
         )
+    except JobCancelledError:
+        _set_run(status="cancelled", progress=100, stage="Отменено пользователем.")
+        CANCEL_REGISTRY.cleanup(run_id)
     except Exception as exc:
         _set_run(status="error", progress=100, stage="Ошибка автопилота", error=str(exc))
         with AUTOPILOT_LOCK:
@@ -2029,6 +2392,7 @@ def api_start_autopilot(req: AutopilotRequest) -> AutopilotRun:
         progress=3,
         stage="Запуск автопилота...",
         style=req.style,
+        pacing_mode=req.pacing_mode,
         created_at=datetime.now(timezone.utc).isoformat(),
     )
     with AUTOPILOT_LOCK:
@@ -2044,15 +2408,19 @@ def api_start_autopilot(req: AutopilotRequest) -> AutopilotRun:
 async def api_start_autopilot_upload(
     file: UploadFile = File(...),
     style: str = Form(default="auto"),
+    pacing_mode: str = Form(default="story"),
     shorts_count: int = Form(default=3),
     target_duration: int = Form(default=45),
     niche_preset: str = Form(default="general"),
     mode: str = Form(default="auto"),
     gemini_api_key: Optional[str] = Form(default=None),
     gemini_model: str = Form(default=DEFAULT_GEMINI_MODEL),
+    local_llm_url: Optional[str] = Form(default=None),
+    local_llm_model: Optional[str] = Form(default=None),
     music_file: Optional[str] = Form(default=None),
     watermark_file: Optional[str] = Form(default=None),
 ) -> AutopilotRun:
+    _prune_old_uploads(max_age_hours=24.0)
     orig_name = Path(file.filename or "local_video.mp4")
     ext = orig_name.suffix.lower()
     if ext not in ALLOWED_VIDEO_EXTS:
@@ -2064,15 +2432,19 @@ async def api_start_autopilot_upload(
         shutil.copyfileobj(file.file, out)
 
     safe_style = style if style in ("auto", "physics", "clean") else "auto"
+    safe_pacing = pacing_mode if pacing_mode in ("story", "montage") else "story"
     req = AutopilotRequest(
         url=f"local://{video_id}",
         style=safe_style,
+        pacing_mode=safe_pacing,
         shorts_count=max(1, min(5, int(shorts_count or 3))),
         target_duration=max(20, min(60, int(target_duration or 45))),
         niche_preset=niche_preset or "general",
-        mode=mode if mode in ("auto", "ai", "local") else "auto",
+        mode=mode if mode in ("auto", "ai", "local_llm", "local") else "auto",
         gemini_api_key=gemini_api_key,
         gemini_model=gemini_model,
+        local_llm_url=local_llm_url,
+        local_llm_model=local_llm_model,
         music_file=music_file,
         watermark_file=watermark_file,
     )
@@ -2083,6 +2455,7 @@ async def api_start_autopilot_upload(
         progress=3,
         stage="Файл загружен, запуск автопилота...",
         style=safe_style,
+        pacing_mode=safe_pacing,
         created_at=datetime.now(timezone.utc).isoformat(),
     )
     with AUTOPILOT_LOCK:
@@ -2096,6 +2469,28 @@ async def api_start_autopilot_upload(
     )
     t.start()
     return run
+
+
+@app.post("/api/autopilot/{run_id}/cancel")
+def api_cancel_autopilot(run_id: str) -> dict:
+    safe = _safe_id(run_id)
+    killed = CANCEL_REGISTRY.cancel(safe)
+    with AUTOPILOT_LOCK:
+        run = AUTOPILOT_RUNS.get(safe)
+        if run and run.status not in ("done", "error"):
+            run.status = "cancelled"
+            run.stage = "Отменено пользователем."
+            for it in run.items:
+                if it.status not in ("done", "error"):
+                    it.status = "cancelled"
+                    it.stage = "Отменено"
+                    if it.job_id:
+                        with JOBS_LOCK:
+                            rj = JOBS.get(it.job_id)
+                            if rj and rj.status not in ("done", "error"):
+                                rj.status = "cancelled"
+                                rj.stage = "Отменено пользователем."
+    return {"cancelled": True, "run_id": safe, "killed_processes": killed}
 
 
 @app.get("/api/autopilot/{run_id}", response_model=AutopilotRun)

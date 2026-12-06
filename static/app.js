@@ -1,6 +1,8 @@
 (() => {
   const STORAGE_KEY = "clippulse_gemini_api_key";
   const STORAGE_MODEL = "clippulse_gemini_model";
+  const STORAGE_LOCAL_LLM_URL = "clippulse_local_llm_url";
+  const STORAGE_LOCAL_LLM_MODEL = "clippulse_local_llm_model";
   const STORAGE_COOKIES_BROWSER = "clippulse_cookies_browser";
   const STORAGE_PROXY = "clippulse_proxy_url";
   const STORAGE_PREFS = "clippulse_studio_prefs_v1";
@@ -183,6 +185,7 @@
     heroProfileSelect: $("heroProfileSelect"),
     queueDashboard: $("queueDashboard"),
     queueSummaryText: $("queueSummaryText"),
+    cancelQueueBtn: $("cancelQueueBtn"),
     downloadQueueZipBtn: $("downloadQueueZipBtn"),
     closeQueueBtn: $("closeQueueBtn"),
     queueItemsList: $("queueItemsList"),
@@ -200,6 +203,7 @@
     autopilotStepper: $("autopilotStepper"),
     autopilotStageText: $("autopilotStageText"),
     autopilotPercentText: $("autopilotPercentText"),
+    cancelAutopilotBtn: $("cancelAutopilotBtn"),
     autopilotProgressFill: $("autopilotProgressFill"),
     autopilotError: $("autopilotError"),
     autopilotGrid: $("autopilotGrid"),
@@ -212,6 +216,7 @@
     clearUrlBtn: $("clearUrlBtn"),
     toastContainer: $("toastContainer"),
     targetDuration: $("targetDuration"),
+    pacingModeSelect: $("pacingModeSelect"),
     shortsCount: $("shortsCount"),
     nichePreset: $("nichePreset"),
     customPromptRow: $("customPromptRow"),
@@ -406,6 +411,7 @@
     batchJobsList: $("batchJobsList"),
     downloadBatchZipBtn: $("downloadBatchZipBtn"),
     renderError: $("renderError"),
+    cancelRenderBtn: $("cancelRenderBtn"),
     outputPreviewBox: $("outputPreviewBox"),
     outputViralBadge: $("outputViralBadge"),
     outputMeta: $("outputMeta"),
@@ -420,12 +426,22 @@
 
     historyCount: $("historyCount"),
     historySortSelect: $("historySortSelect"),
+    openOutputsFolderBtn: $("openOutputsFolderBtn"),
+    pruneOldOutputsBtn: $("pruneOldOutputsBtn"),
     exportHistoryZipBtn: $("exportHistoryZipBtn"),
     historyEmpty: $("historyEmpty"),
     historyGrid: $("historyGrid"),
 
     settingsModal: $("settingsModal"),
     closeSettingsBtn: $("closeSettingsBtn"),
+    presetOllamaBtn: $("presetOllamaBtn"),
+    presetLmStudioBtn: $("presetLmStudioBtn"),
+    presetLocalLlmOffBtn: $("presetLocalLlmOffBtn"),
+    localLlmUrlInput: $("localLlmUrlInput"),
+    probeLocalLlmBtn: $("probeLocalLlmBtn"),
+    localLlmModelSelect: $("localLlmModelSelect"),
+    localLlmModelCustom: $("localLlmModelCustom"),
+    localLlmStatus: $("localLlmStatus"),
     geminiKeyInput: $("geminiKeyInput"),
     toggleKeyVisibility: $("toggleKeyVisibility"),
     geminiModelSelect: $("geminiModelSelect"),
@@ -437,6 +453,11 @@
     proxyUrlInput: $("proxyUrlInput"),
     modalCacheInfo: $("modalCacheInfo"),
     modalClearCacheBtn: $("modalClearCacheBtn"),
+    modalUploadsInfo: $("modalUploadsInfo"),
+    modalClearUploadsBtn: $("modalClearUploadsBtn"),
+    modalOutputsInfo: $("modalOutputsInfo"),
+    modalOpenFolderBtn: $("modalOpenFolderBtn"),
+    modalPruneOutputsBtn: $("modalPruneOutputsBtn"),
     clearKeyBtn: $("clearKeyBtn"),
     saveSettingsBtn: $("saveSettingsBtn"),
   };
@@ -534,10 +555,30 @@
     });
   }
 
+  function getSavedLocalLlmUrl() {
+    return (localStorage.getItem(STORAGE_LOCAL_LLM_URL) || "").trim();
+  }
+
+  function getSavedLocalLlmModel() {
+    return (localStorage.getItem(STORAGE_LOCAL_LLM_MODEL) || "").trim();
+  }
+
+  function getPacingMode() {
+    return els.pacingModeSelect?.value === "montage" ? "montage" : "story";
+  }
+
   function refreshAiStatusPill() {
     const hasKey = Boolean(getSavedKey()) || state.hasEnvGeminiKey;
-    els.aiStatusDot.classList.toggle("ai-ready", hasKey);
-    els.aiStatusText.textContent = hasKey ? "Настройки • Gemini ИИ" : "Настройки • Бесплатно";
+    const localUrl = getSavedLocalLlmUrl();
+    els.aiStatusDot.classList.toggle("ai-ready", hasKey || Boolean(localUrl));
+    if (hasKey) {
+      els.aiStatusText.textContent = "Настройки • Gemini ИИ";
+    } else if (localUrl) {
+      const label = localUrl.includes("11434") ? "Ollama" : localUrl.includes("1234") ? "LM Studio" : "Лок. ИИ";
+      els.aiStatusText.textContent = `Настройки • ${label}`;
+    } else {
+      els.aiStatusText.textContent = "Настройки • Бесплатно";
+    }
   }
 
   function showError(el, msg) {
@@ -885,14 +926,24 @@
     els.ytPreviewLabel.textContent = "Пауза";
   });
 
-  // ===== Cache Management =====
+  // ===== Storage & Cache Management =====
   async function refreshCacheStats() {
     try {
-      const resp = await fetch("/api/cache");
-      if (!resp.ok) return;
-      const c = await resp.json();
-      els.cacheStatusText.textContent = `🗑 Кэш: ${Math.round(c.total_mb)} МБ`;
-      els.modalCacheInfo.textContent = `${pluralRu(c.file_count, "файл", "файла", "файлов")} • ${c.total_mb} МБ (автоочистка > ${c.max_gb} ГБ / ${c.max_days} дн.)`;
+      const [cResp, sResp] = await Promise.all([fetch("/api/cache"), fetch("/api/storage")]);
+      if (cResp.ok) {
+        const c = await cResp.json();
+        els.cacheStatusText.textContent = `🗑 Кэш: ${Math.round(c.total_mb)} МБ`;
+        els.modalCacheInfo.textContent = `${pluralRu(c.file_count, "файл", "файла", "файлов")} • ${c.total_mb} МБ (автоочистка > ${c.max_gb} ГБ / ${c.max_days} дн.)`;
+      }
+      if (sResp.ok) {
+        const st = await sResp.json();
+        if (els.modalUploadsInfo && st.uploads) {
+          els.modalUploadsInfo.textContent = `${pluralRu(st.uploads.file_count, "файл", "файла", "файлов")} • ${st.uploads.total_mb} МБ (автоочистка > 24 ч)`;
+        }
+        if (els.modalOutputsInfo && st.outputs) {
+          els.modalOutputsInfo.textContent = `${pluralRu(st.outputs.file_count, "файл", "файла", "файлов")} • ${st.outputs.total_mb} МБ`;
+        }
+      }
     } catch (_) {}
   }
 
@@ -903,12 +954,45 @@
       if (resp.ok) {
         const data = await resp.json();
         await refreshCacheStats();
-        els.analyzeNotice.textContent = `Кэш очищен: удалено ${data.removed_files} файл(ов), освобождено ${data.freed_mb} МБ.`;
-        els.analyzeNotice.classList.remove("hidden");
+        showToast(`✓ Кэш очищен: освобождено ${data.freed_mb} МБ`);
       }
     } catch (_) {
       await refreshCacheStats();
     }
+  }
+
+  async function handleClearUploads() {
+    try {
+      const resp = await fetch("/api/uploads", { method: "DELETE" });
+      if (resp.ok) {
+        const data = await resp.json();
+        await refreshCacheStats();
+        showToast(`✓ Загрузки очищены: освобождено ${data.freed_mb} МБ`);
+      }
+    } catch (_) {}
+  }
+
+  async function handlePruneOldOutputs() {
+    try {
+      const resp = await fetch("/api/outputs/old?keep_latest=5", { method: "DELETE" });
+      if (resp.ok) {
+        const data = await resp.json();
+        await refreshCacheStats();
+        await loadHistory();
+        showToast(data.pruned_jobs > 0 ? `✓ Удалено старых роликов: ${data.pruned_jobs} (${data.freed_mb} МБ)` : "Старых роликов нет (≤ 5 шт.)", "info");
+      }
+    } catch (_) {}
+  }
+
+  async function handleOpenOutputsFolder() {
+    try {
+      const resp = await fetch("/api/outputs/open-folder", { method: "POST" });
+      if (resp.ok) {
+        showToast("📂 Папка с готовыми видео открыта в Проводнике");
+      } else {
+        showToast("Не удалось открыть папку", "info");
+      }
+    } catch (_) {}
   }
 
   els.cacheBtn.addEventListener("click", () => {
@@ -917,6 +1001,11 @@
     }
   });
   els.modalClearCacheBtn.addEventListener("click", handleClearCache);
+  els.modalClearUploadsBtn?.addEventListener("click", handleClearUploads);
+  els.modalPruneOutputsBtn?.addEventListener("click", handlePruneOldOutputs);
+  els.pruneOldOutputsBtn?.addEventListener("click", handlePruneOldOutputs);
+  els.openOutputsFolderBtn?.addEventListener("click", handleOpenOutputsFolder);
+  els.modalOpenFolderBtn?.addEventListener("click", handleOpenOutputsFolder);
 
   // ===== Packs Bar & Viral Score Dashboard =====
   function scoreColor(val) {
@@ -1003,6 +1092,8 @@
           mode: els.analysisMode.value,
           gemini_api_key: getSavedKey() || null,
           gemini_model: getSavedModel(),
+          local_llm_url: getSavedLocalLlmUrl() || null,
+          local_llm_model: getSavedLocalLlmModel() || null,
         }),
       });
       if (!resp.ok) throw new Error("Не удалось пересчитать оценку.");
@@ -2528,10 +2619,13 @@
         fd.append("target_duration", String(parseInt(els.targetDuration.value, 10) || 55));
         fd.append("shorts_count", String(parseInt(els.shortsCount.value, 10) || 1));
         fd.append("mode", els.analysisMode.value);
+        fd.append("pacing_mode", getPacingMode());
         fd.append("niche_preset", els.nichePreset.value || "general");
         if (els.customPromptInput.value.trim()) fd.append("custom_prompt", els.customPromptInput.value.trim());
         if (getSavedKey()) fd.append("gemini_api_key", getSavedKey());
         fd.append("gemini_model", getSavedModel());
+        if (getSavedLocalLlmUrl()) fd.append("local_llm_url", getSavedLocalLlmUrl());
+        if (getSavedLocalLlmModel()) fd.append("local_llm_model", getSavedLocalLlmModel());
 
         const resp = await fetch("/api/upload", { method: "POST", body: fd });
         const data = await resp.json();
@@ -2571,8 +2665,11 @@
           niche_preset: els.nichePreset.value || "general",
           custom_prompt: els.customPromptInput.value.trim() || null,
           mode: els.analysisMode.value,
+          pacing_mode: getPacingMode(),
           gemini_api_key: getSavedKey() || null,
           gemini_model: getSavedModel(),
+          local_llm_url: getSavedLocalLlmUrl() || null,
+          local_llm_model: getSavedLocalLlmModel() || null,
           cookies_browser: getSavedCookiesBrowser() || null,
           proxy_url: getSavedProxy() || null,
         }),
@@ -3265,12 +3362,16 @@
           loadHistory();
           refreshCacheStats();
           updateDurationMeter();
-        } else if (job.status === "error") {
+        } else if (job.status === "error" || job.status === "cancelled") {
           clearInterval(state.pollTimer);
           state.pollTimer = null;
           try { sessionStorage.removeItem(SESSION_ACTIVE_JOB); } catch (_) {}
           els.renderProgressBox.classList.add("hidden");
-          showError(els.renderError, job.error || "Ошибка при сборке видео.");
+          if (job.status === "cancelled") {
+            showToast("⏹ Рендер остановлен", "info");
+          } else {
+            showError(els.renderError, job.error || "Ошибка при сборке видео.");
+          }
           updateDurationMeter();
         }
       } catch (_) {
@@ -3288,6 +3389,138 @@
 
     check();
     state.pollTimer = setInterval(check, 900);
+  }
+
+  els.cancelRenderBtn?.addEventListener("click", async () => {
+    if (!state.activeJobId) return;
+    try {
+      await fetch(`/api/jobs/${encodeURIComponent(state.activeJobId)}/cancel`, { method: "POST" });
+      showToast("⏹ Останавливаем рендер...", "info");
+    } catch (_) {}
+  });
+
+  // ===== Quick 1-Click Inline Card Rebuild (Physics / Hook Title / Subtitle Style) =====
+  function attachQuickRebuildControl(item, extrasContainer, cardBody, onRebuilt) {
+    if (!item.job_id || item.can_rebuild === false) return;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "extra-pill-btn";
+    btn.textContent = "🔄 Пересобрать";
+    btn.title = "Быстро поменять заголовок-хук, физику снизу или стиль субтитров за 5–10 сек";
+    extrasContainer.appendChild(btn);
+
+    let panel = null;
+    btn.addEventListener("click", () => {
+      if (panel) {
+        panel.remove();
+        panel = null;
+        return;
+      }
+      panel = document.createElement("div");
+      panel.className = "quick-rebuild-panel";
+
+      const titleInp = document.createElement("input");
+      titleInp.type = "text";
+      titleInp.value = item.short_title || "";
+      titleInp.placeholder = "Новый заголовок-хук...";
+
+      const row = document.createElement("div");
+      row.className = "quick-rebuild-row";
+
+      const satSel = document.createElement("select");
+      const satOpts = [
+        ["", "Физика: оставить"],
+        ["off", "Без физики"],
+        ["random", "🎲 Случайная"],
+        ["rings", "1. Кольца"],
+        ["multiply", "2. Размножение"],
+        ["gap", "3. Просвет"],
+        ["grow", "4. Рост шара"],
+        ["traps", "5. Ловушки"],
+        ["spikes", "6. Шипы"],
+        ["race", "7. Гонка x1–x4"],
+        ["plinko", "8. Плинко"],
+        ["battle", "9. Битва цветов"],
+      ];
+      satOpts.forEach(([v, lbl]) => {
+        const o = document.createElement("option");
+        o.value = v;
+        o.textContent = lbl;
+        if (v && v === item.satisfying_mode) o.selected = true;
+        satSel.appendChild(o);
+      });
+
+      const subSel = document.createElement("select");
+      [
+        ["", "Субтитры: оставить"],
+        ["hormozi", "🔥 Hormozi Pop"],
+        ["karaoke", "Караоке"],
+        ["neon_box", "Неон-бокс"],
+        ["classic", "Классика"],
+      ].forEach(([v, lbl]) => {
+        const o = document.createElement("option");
+        o.value = v;
+        o.textContent = lbl;
+        subSel.appendChild(o);
+      });
+      row.append(satSel, subSel);
+
+      const foot = document.createElement("div");
+      foot.className = "quick-rebuild-footer";
+      const stSpan = document.createElement("span");
+      stSpan.className = "quick-rebuild-status";
+      stSpan.textContent = "Из кэша (~6–12 сек)";
+
+      const goBtn = document.createElement("button");
+      goBtn.type = "button";
+      goBtn.className = "btn btn-sm btn-primary";
+      goBtn.textContent = "⚡ Применить";
+
+      goBtn.addEventListener("click", async () => {
+        goBtn.disabled = true;
+        stSpan.textContent = "Запуск пересборки...";
+        try {
+          const payload = {};
+          if (titleInp.value.trim()) payload.short_title = titleInp.value.trim();
+          if (satSel.value) payload.satisfying_bg = satSel.value;
+          if (subSel.value) payload.subtitle_style = subSel.value;
+          const resp = await fetch(`/api/jobs/${encodeURIComponent(item.job_id)}/rebuild`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const newJob = await resp.json();
+          if (!resp.ok) throw new Error(newJob.detail || "Не удалось пересобрать.");
+
+          const poll = setInterval(async () => {
+            try {
+              const jr = await fetch(`/api/jobs/${encodeURIComponent(newJob.job_id)}`);
+              if (!jr.ok) return;
+              const jd = await jr.json();
+              stSpan.textContent = `${jd.progress || 0}% • ${jd.stage || "Сборка..."}`;
+              if (jd.status === "done") {
+                clearInterval(poll);
+                showToast("✓ Ролик пересобран!");
+                if (panel) { panel.remove(); panel = null; }
+                loadHistory();
+                if (typeof onRebuilt === "function") onRebuilt(jd);
+              } else if (jd.status === "error" || jd.status === "cancelled") {
+                clearInterval(poll);
+                stSpan.textContent = jd.error || "Ошибка";
+                goBtn.disabled = false;
+              }
+            } catch (_) {}
+          }, 900);
+        } catch (err) {
+          stSpan.textContent = err.message || "Ошибка";
+          goBtn.disabled = false;
+        }
+      });
+
+      foot.append(stSpan, goBtn);
+      panel.append(titleInp, row, foot);
+      cardBody.appendChild(panel);
+    });
   }
 
   // ===== Batch Render =====
@@ -3605,6 +3838,7 @@
 
     els.historyCount.textContent = pluralRu(items.length, "ролик", "ролика", "роликов");
     els.exportHistoryZipBtn.classList.toggle("hidden", items.length === 0);
+    els.pruneOldOutputsBtn?.classList.toggle("hidden", items.length <= 5);
     els.historyEmpty.classList.toggle("hidden", items.length > 0);
     els.historyGrid.innerHTML = "";
 
@@ -3712,6 +3946,7 @@
         showToast("Ролик удалён", "info");
         loadHistory();
       });
+      attachQuickRebuildControl(item, extras, body);
       extras.append(del);
 
       body.append(meta, actions, extras);
@@ -3738,9 +3973,47 @@
     els.deleteCookiesBtn.classList.toggle("hidden", !state.hasCookiesFile);
   }
 
+  async function probeLocalLlmModels(customUrl) {
+    const urlVal = (customUrl !== undefined ? customUrl : els.localLlmUrlInput?.value || "").trim();
+    if (els.localLlmStatus) els.localLlmStatus.textContent = "Поиск запущенного Ollama / LM Studio...";
+    try {
+      const qs = urlVal ? `?url=${encodeURIComponent(urlVal)}` : "";
+      const resp = await fetch(`/api/llm/local/status${qs}`);
+      if (!resp.ok) throw new Error("Ошибка проверки");
+      const data = await resp.json();
+      if (data.available && Array.isArray(data.models) && data.models.length) {
+        if (els.localLlmUrlInput && data.url) els.localLlmUrlInput.value = data.url;
+        if (els.localLlmModelSelect) {
+          const prev = getSavedLocalLlmModel();
+          els.localLlmModelSelect.innerHTML = '<option value="">Автовыбор первой модели</option>';
+          data.models.forEach((m) => {
+            const opt = document.createElement("option");
+            opt.value = m;
+            opt.textContent = m;
+            if (m === prev) opt.selected = true;
+            els.localLlmModelSelect.appendChild(opt);
+          });
+          if (!prev && data.models[0]) els.localLlmModelSelect.value = data.models[0];
+        }
+        if (els.localLlmStatus) {
+          els.localLlmStatus.textContent = `✓ Подключено (${data.provider}): найдено ${data.models.length} мод. — полностью бесплатно!`;
+        }
+        showToast(`✓ Локальный ИИ найден (${data.models[0]})`);
+      } else {
+        if (els.localLlmStatus) {
+          els.localLlmStatus.textContent = "Сервер не найден. Запустите Ollama или LM Studio и нажмите «Найти модели» ещё раз.";
+        }
+      }
+    } catch (_) {
+      if (els.localLlmStatus) els.localLlmStatus.textContent = "Не удалось подключиться к локальному ИИ.";
+    }
+  }
+
   function openSettings() {
     els.geminiKeyInput.value = getSavedKey();
     els.geminiModelSelect.value = getSavedModel();
+    if (els.localLlmUrlInput) els.localLlmUrlInput.value = getSavedLocalLlmUrl();
+    if (els.localLlmModelCustom) els.localLlmModelCustom.value = getSavedLocalLlmModel();
     els.cookiesBrowserSelect.value = getSavedCookiesBrowser();
     els.proxyUrlInput.value = getSavedProxy();
     els.geminiKeyInput.type = "password";
@@ -3749,6 +4022,27 @@
     refreshCacheStats();
     els.settingsModal.classList.remove("hidden");
   }
+
+  els.presetOllamaBtn?.addEventListener("click", () => {
+    els.localLlmUrlInput.value = "http://127.0.0.1:11434/v1";
+    probeLocalLlmModels("http://127.0.0.1:11434/v1");
+  });
+  els.presetLmStudioBtn?.addEventListener("click", () => {
+    els.localLlmUrlInput.value = "http://127.0.0.1:1234/v1";
+    probeLocalLlmModels("http://127.0.0.1:1234/v1");
+  });
+  els.presetLocalLlmOffBtn?.addEventListener("click", () => {
+    els.localLlmUrlInput.value = "";
+    if (els.localLlmModelSelect) els.localLlmModelSelect.value = "";
+    if (els.localLlmModelCustom) els.localLlmModelCustom.value = "";
+    if (els.localLlmStatus) els.localLlmStatus.textContent = "Локальный ИИ отключён.";
+  });
+  els.probeLocalLlmBtn?.addEventListener("click", () => probeLocalLlmModels());
+  els.localLlmModelSelect?.addEventListener("change", () => {
+    if (els.localLlmModelSelect.value && els.localLlmModelCustom) {
+      els.localLlmModelCustom.value = els.localLlmModelSelect.value;
+    }
+  });
 
   function closeSettings() {
     els.settingsModal.classList.add("hidden");
@@ -3803,9 +4097,16 @@
     if (key) localStorage.setItem(STORAGE_KEY, key);
     else localStorage.removeItem(STORAGE_KEY);
     localStorage.setItem(STORAGE_MODEL, els.geminiModelSelect.value || DEFAULT_MODEL);
+    const llmUrl = (els.localLlmUrlInput?.value || "").trim();
+    const llmModel = (els.localLlmModelCustom?.value || els.localLlmModelSelect?.value || "").trim();
+    if (llmUrl) localStorage.setItem(STORAGE_LOCAL_LLM_URL, llmUrl);
+    else localStorage.removeItem(STORAGE_LOCAL_LLM_URL);
+    if (llmModel) localStorage.setItem(STORAGE_LOCAL_LLM_MODEL, llmModel);
+    else localStorage.removeItem(STORAGE_LOCAL_LLM_MODEL);
     localStorage.setItem(STORAGE_COOKIES_BROWSER, els.cookiesBrowserSelect.value || "");
     localStorage.setItem(STORAGE_PROXY, els.proxyUrlInput.value.trim());
     refreshAiStatusPill();
+    showToast("✓ Настройки сохранены");
     closeSettings();
   });
 
@@ -4011,10 +4312,13 @@
           target_duration: parseInt(els.targetDuration.value, 10) || 55,
           shorts_count: parseInt(els.shortsCount.value, 10) || 2,
           mode: els.analysisMode.value,
+          pacing_mode: getPacingMode(),
           niche_preset: els.nichePreset.value || "general",
           custom_prompt: els.customPromptInput.value.trim() || null,
           gemini_api_key: getSavedKey() || null,
           gemini_model: getSavedModel(),
+          local_llm_url: getSavedLocalLlmUrl() || null,
+          local_llm_model: getSavedLocalLlmModel() || null,
           cookies_browser: getSavedCookiesBrowser() || null,
           proxy_url: getSavedProxy() || null,
           aspect_ratio: state.aspectRatio,
@@ -4139,7 +4443,16 @@
 
     els.downloadQueueZipBtn.classList.toggle("hidden", doneJobIds.length === 0);
     els.downloadQueueZipBtn.dataset.jobIds = JSON.stringify(doneJobIds);
+    els.cancelQueueBtn?.classList.toggle("hidden", q.status === "done" || q.status === "error" || q.status === "cancelled");
   }
+
+  els.cancelQueueBtn?.addEventListener("click", async () => {
+    if (!state.queueId) return;
+    try {
+      await fetch(`/api/queue/${encodeURIComponent(state.queueId)}/cancel`, { method: "POST" });
+      showToast("⏹ Очередь остановлена", "info");
+    } catch (_) {}
+  });
 
   function pollBatchQueue(queueId) {
     if (state.queuePollTimer) clearInterval(state.queuePollTimer);
@@ -4159,9 +4472,10 @@
         const q = await resp.json();
         state.queueData = q;
         renderQueueDashboard(q);
-        if (q.status === "done" || q.status === "error") {
+        if (q.status === "done" || q.status === "error" || q.status === "cancelled") {
           clearInterval(state.queuePollTimer);
           state.queuePollTimer = null;
+          els.cancelQueueBtn?.classList.add("hidden");
           loadHistory();
           refreshCacheStats();
         }
@@ -4258,12 +4572,15 @@
         const fd = new FormData();
         fd.append("file", state.localFile);
         fd.append("style", state.autopilotStyle);
+        fd.append("pacing_mode", getPacingMode());
         fd.append("shorts_count", String(count));
         fd.append("target_duration", String(dur));
         fd.append("niche_preset", els.nichePreset.value || "general");
         fd.append("mode", els.analysisMode.value || "auto");
         if (getSavedKey()) fd.append("gemini_api_key", getSavedKey());
         fd.append("gemini_model", getSavedModel());
+        if (getSavedLocalLlmUrl()) fd.append("local_llm_url", getSavedLocalLlmUrl());
+        if (getSavedLocalLlmModel()) fd.append("local_llm_model", getSavedLocalLlmModel());
         if (state.musicFile) fd.append("music_file", state.musicFile);
         if (state.watermarkFile) fd.append("watermark_file", state.watermarkFile);
         resp = await fetch("/api/autopilot/upload", { method: "POST", body: fd });
@@ -4274,12 +4591,15 @@
           body: JSON.stringify({
             url: els.youtubeUrl.value.trim(),
             style: state.autopilotStyle,
+            pacing_mode: getPacingMode(),
             shorts_count: count,
             target_duration: dur,
             niche_preset: els.nichePreset.value || "general",
             mode: els.analysisMode.value || "auto",
             gemini_api_key: getSavedKey() || null,
             gemini_model: getSavedModel(),
+            local_llm_url: getSavedLocalLlmUrl() || null,
+            local_llm_model: getSavedLocalLlmModel() || null,
             cookies_browser: getSavedCookiesBrowser() || null,
             proxy_url: getSavedProxy() || null,
             music_file: state.musicFile || null,
@@ -4328,6 +4648,9 @@
     if (run.status === "done") {
       els.autopilotSubtitle.textContent = `Собрано ${pluralRu(doneCount, "ролик", "ролика", "роликов")} из «${run.video?.title || ""}» — посмотрите, отметьте лучшие и скачайте.`;
       els.autopilotProgressBox.classList.add("hidden");
+    } else if (run.status === "cancelled") {
+      els.autopilotSubtitle.textContent = "Сборка остановлена пользователем.";
+      els.autopilotProgressBox.classList.add("hidden");
     } else if (run.status === "error") {
       els.autopilotProgressBox.classList.add("hidden");
       showError(els.autopilotError, run.error || "Ошибка при автоматической сборке.");
@@ -4350,7 +4673,7 @@
     items.forEach((it, idx) => {
       let card = els.autopilotGrid.querySelector(`.auto-card[data-pack-id="${CSS.escape(it.pack_id)}"]`);
       const prevState = card ? card.dataset.state : null;
-      const curState = it.status === "done" ? "done" : it.status === "error" ? "error" : "rendering";
+      const curState = it.status === "done" ? "done" : it.status === "error" ? "error" : it.status === "cancelled" ? "cancelled" : "rendering";
 
       if (!card) {
         card = document.createElement("div");
@@ -4390,11 +4713,13 @@
         return;
       }
 
-      if (curState === "error") {
-        if (prevState !== "error") {
-          card.dataset.state = "error";
+      if (curState === "error" || curState === "cancelled") {
+        if (prevState !== curState) {
+          card.dataset.state = curState;
+          const badgeHtml = curState === "cancelled" ? `<div class="q-pill-skip">⏹ Отменено</div>` : `<div class="q-pill-err">Ошибка рендера</div>`;
+          const detail = curState === "cancelled" ? "Остановлено пользователем" : (it.error || "Сбой");
           card.innerHTML =
-            `<div class="auto-video-frame"><div class="auto-placeholder"><div class="q-pill-err">Ошибка рендера</div><div class="auto-placeholder-stage">${escapeHtml(it.error || "Сбой")}</div></div></div>` +
+            `<div class="auto-video-frame"><div class="auto-placeholder">${badgeHtml}<div class="auto-placeholder-stage">${escapeHtml(detail)}</div></div></div>` +
             `<div class="auto-card-body"><div class="auto-card-title">${escapeHtml(it.short_title || "")}</div></div>`;
         }
         return;
@@ -4553,6 +4878,16 @@
             els.workspace.scrollIntoView({ behavior: "smooth", block: "start" });
           }
         });
+        attachQuickRebuildControl(it, extras, body, (rebuilt) => {
+          video.src = rebuilt.output_url;
+          if (rebuilt.cover_url) video.poster = rebuilt.cover_url;
+          title.textContent = rebuilt.short_title || title.textContent;
+          dl.href = `${rebuilt.output_url}?download=1`;
+          if (rebuilt.download_filename) dl.setAttribute("download", rebuilt.download_filename);
+          it.job_id = rebuilt.job_id;
+          it.output_url = rebuilt.output_url;
+          it.short_title = rebuilt.short_title;
+        });
         extras.appendChild(editBtn);
 
         body.appendChild(actions);
@@ -4592,10 +4927,11 @@
         failCount = 0;
         const run = await resp.json();
         renderAutopilotGallery(run);
-        if (run.status === "done" || run.status === "error") {
+        if (run.status === "done" || run.status === "error" || run.status === "cancelled") {
           clearInterval(state.autopilotPollTimer);
           state.autopilotPollTimer = null;
           try { sessionStorage.removeItem(SESSION_ACTIVE_AUTOPILOT); } catch (_) {}
+          if (run.status === "cancelled") showToast("⏹ Автопилот остановлен", "info");
           loadHistory();
           refreshCacheStats();
         }
@@ -4612,6 +4948,14 @@
     tick();
     state.autopilotPollTimer = setInterval(tick, 1100);
   }
+
+  els.cancelAutopilotBtn?.addEventListener("click", async () => {
+    if (!state.autopilotRunId) return;
+    try {
+      await fetch(`/api/autopilot/${encodeURIComponent(state.autopilotRunId)}/cancel`, { method: "POST" });
+      showToast("⏹ Останавливаем автопилот...", "info");
+    } catch (_) {}
+  });
 
   els.downloadAutoZipBtn?.addEventListener("click", () => {
     const ids = [...state.autopilotSelectedIds];

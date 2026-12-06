@@ -3685,3 +3685,148 @@ body {
     overflow-x: auto;
   }
 }
+
+/* === ClipPulse 2.5: Cancel Buttons, Inline Quick Rebuild, Local LLM & Storage Controls === */
+.progress-top-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.btn-cancel-pill {
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.14);
+  color: #fca5a5;
+  font-size: 0.76rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.btn-cancel-pill:hover {
+  background: rgba(239, 68, 68, 0.28);
+  border-color: #ef4444;
+  color: #fff;
+}
+
+.quick-rebuild-panel {
+  margin-top: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  background: rgba(10, 13, 24, 0.88);
+  border: 1px solid rgba(124, 92, 255, 0.36);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.quick-rebuild-panel input,
+.quick-rebuild-panel select {
+  width: 100%;
+  height: 32px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: #0d111d;
+  color: #f8fafc;
+  font-size: 0.78rem;
+  outline: none;
+}
+
+.quick-rebuild-panel input:focus,
+.quick-rebuild-panel select:focus {
+  border-color: var(--accent-2);
+}
+
+.quick-rebuild-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.quick-rebuild-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.quick-rebuild-status {
+  font-size: 0.74rem;
+  color: #a5b4fc;
+}
+
+.local-llm-card {
+  padding: 12px 13px;
+  border-radius: 12px;
+  background: rgba(124, 92, 255, 0.08);
+  border: 1px solid rgba(124, 92, 255, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-bottom: 14px;
+}
+
+.local-llm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 0.86rem;
+}
+
+.local-llm-presets {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.mini-chip {
+  padding: 3px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: #101524;
+  color: #cbd5e1;
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.mini-chip:hover {
+  border-color: var(--accent-2);
+  color: #fff;
+}
+
+.local-llm-model-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.local-llm-model-row select,
+.local-llm-model-row input {
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: #0d1018;
+  color: var(--text);
+  font-size: 0.8rem;
+}
+
+.storage-modal-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.storage-box-btns {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}

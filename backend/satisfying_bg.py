@@ -14,6 +14,8 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 
+from .cancel_registry import CANCEL_REGISTRY, JobCancelledError
+
 SATISFYING_MODES: dict[str, dict[str, str]] = {
     "rings": {"label": "1. Побег из колец", "short": "Кольца"},
     "multiply": {"label": "2. Размножение", "short": "Размножение"},
@@ -1745,6 +1747,7 @@ def generate_satisfying_media(
     encoder_args: Optional[list[str]] = None,
     seed: Optional[int] = None,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    cancel_key: Optional[str] = None,
 ) -> tuple[str, Path, Optional[Path]]:
     """
     Generate a high-quality procedural physics neon video (piped raw BGR24 -> FFmpeg)
@@ -1796,6 +1799,7 @@ def generate_satisfying_media(
     ]
 
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    CANCEL_REGISTRY.register_process(cancel_key, proc)
     assert proc.stdin is not None
     glow_w, glow_h = max(24, width // 6), max(24, height // 6)
     label = SATISFYING_MODES[resolved]["short"]
@@ -1806,6 +1810,8 @@ def generate_satisfying_media(
     pipe_broken = False
     try:
         for frame_idx in range(total_frames):
+            if cancel_key and (frame_idx % 5 == 0) and CANCEL_REGISTRY.is_cancelled(cancel_key):
+                raise JobCancelledError("Генерация физики отменена пользователем.")
             sim.step(dt)
             np.copyto(canvas, base_bg)
             glow.fill(0)
@@ -1862,6 +1868,7 @@ def generate_satisfying_media(
             err = (stderr_bytes or b"").decode("utf-8", errors="replace")[-300:]
             raise RuntimeError(f"Ошибка рендера физической анимации ({resolved}): {err or 'pipe interrupted'}")
     finally:
+        CANCEL_REGISTRY.unregister_process(cancel_key, proc)
         if proc.stdin and not proc.stdin.closed:
             try:
                 proc.stdin.close()

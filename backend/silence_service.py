@@ -4,7 +4,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from .models import RenderClipInput
+from .models import HeatmapPoint, RenderClipInput
 
 
 _SILENCE_START_RE = re.compile(r"silence_start:\s*([0-9.]+)")
@@ -113,6 +113,90 @@ def detect_speech_intervals(
         return [(start, end)]
 
     return kept
+
+
+def detect_audio_energy_peaks(
+    ffmpeg_exe: str,
+    media_path: Path,
+    duration: float,
+    window_sec: float = 2.0,
+) -> list[HeatmapPoint]:
+    """
+    Fast single-pass audio-energy peak detector (8 kHz mono PCM via FFmpeg + NumPy RMS/spike scoring).
+    Produces normalized HeatmapPoint(0..1) so videos WITHOUT YouTube captions or YouTube Heatmap
+    still surface their most emotional / energetic moments (laughter, shouts, climax).
+    """
+    if duration <= 3.0 or not media_path.exists():
+        return []
+    try:
+        import numpy as np
+    except Exception:
+        return []
+
+    sr = 8000
+    # Cap scan to first 2 hours so memory stays bounded (< 115 MB raw PCM)
+    scan_dur = min(float(duration), 7200.0)
+    cmd = [
+        ffmpeg_exe,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-vn",
+        "-t",
+        f"{scan_dur:.2f}",
+        "-i",
+        str(media_path),
+        "-ac",
+        "1",
+        "-ar",
+        str(sr),
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=40,
+        )
+    except Exception:
+        return []
+
+    raw = proc.stdout or b""
+    if proc.returncode != 0 or len(raw) < sr * 2:
+        return []
+
+    samples = np.frombuffer(raw[: (len(raw) // 2) * 2], dtype=np.int16).astype(np.float32) / 32768.0
+    win_samples = max(sr // 2, int(round(sr * max(1.0, window_sec))))
+    n_wins = len(samples) // win_samples
+    if n_wins < 2:
+        return []
+
+    frames = samples[: n_wins * win_samples].reshape(n_wins, win_samples)
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-10)
+    # Peak excitement = loud RMS + positive jump over local moving baseline (catches laughs/shouts/drops)
+    k = min(9, max(3, n_wins // 8))
+    kernel = np.ones(k, dtype=np.float32) / float(k)
+    baseline = np.convolve(rms, kernel, mode="same")
+    spike = np.maximum(0.0, rms - baseline * 0.85)
+    energy = rms * 0.65 + spike * 0.85
+
+    p10 = float(np.percentile(energy, 10))
+    p98 = float(np.percentile(energy, 98))
+    span = max(1e-5, p98 - p10)
+    norm = np.clip((energy - p10) / span, 0.0, 1.0)
+
+    points: list[HeatmapPoint] = []
+    actual_win = float(win_samples) / float(sr)
+    for idx in range(n_wins):
+        s_t = round(idx * actual_win, 2)
+        e_t = round(min(scan_dur, (idx + 1) * actual_win), 2)
+        if e_t > s_t + 0.2:
+            points.append(HeatmapPoint(start_time=s_t, end_time=e_t, value=round(float(norm[idx]), 4)))
+    return points
 
 
 def apply_silence_removal(

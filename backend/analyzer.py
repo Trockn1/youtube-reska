@@ -428,41 +428,56 @@ def _snap_to_natural_boundaries(
     end: float,
     transcript: list[TranscriptCue],
     duration: float,
-    max_shift: float = 2.4,
+    max_shift: float = 3.6,
 ) -> tuple[float, float]:
-    """Snap clip start/end to nearby sentence endings or speech pauses so clips never cut mid-sentence."""
+    """Snap clip start/end to nearby full sentence boundaries or speech pauses so clips never cut mid-sentence."""
     if not transcript or end - start < 4.0:
         return start, end
 
-    # Find best natural start boundary (first cue after a pause >= 0.35s or after sentence punctuation)
+    def _looks_sentence_start(idx: int) -> tuple[bool, float]:
+        cue = transcript[idx]
+        txt = (cue.text or "").strip()
+        if idx == 0:
+            return True, 0.5
+        prev = transcript[idx - 1]
+        prev_txt = (prev.text or "").rstrip()
+        gap = cue.start - prev.end
+        prev_sent_end = prev_txt.endswith((".", "!", "?", "…"))
+        starts_upper = bool(txt) and txt[0].isupper()
+        if prev_sent_end:
+            return True, 0.42 if starts_upper else 0.95
+        if gap >= 0.45:
+            return True, 0.60 if starts_upper else 0.90
+        if starts_upper and not prev_txt.endswith((",", "-", "—", ":")):
+            return True, 0.85
+        return False, 1.4
+
     best_s = start
-    best_s_dist = max_shift + 0.01
+    best_s_score = max_shift + 0.01
     for i, cue in enumerate(transcript):
         dist = abs(cue.start - start)
         if dist > max_shift:
             continue
-        is_pause = i == 0 or (cue.start - transcript[i - 1].end) >= 0.35
-        prev_sentence_end = i > 0 and transcript[i - 1].text.rstrip().endswith((".", "!", "?", "…"))
-        if is_pause or prev_sentence_end:
-            weighted_dist = dist * (0.65 if prev_sentence_end else 0.85)
-            if weighted_dist < best_s_dist and end - cue.start >= 3.0:
+        ok, weight = _looks_sentence_start(i)
+        if ok:
+            weighted_dist = dist * weight
+            if weighted_dist < best_s_score and end - cue.start >= 3.0:
                 best_s = cue.start
-                best_s_dist = weighted_dist
+                best_s_score = weighted_dist
 
-    # Find best natural end boundary (cue ending with sentence punctuation or followed by pause >= 0.35s)
     best_e = end
-    best_e_dist = max_shift + 0.01
+    best_e_score = max_shift + 0.01
     for i, cue in enumerate(transcript):
         dist = abs(cue.end - end)
         if dist > max_shift:
             continue
-        is_pause = (i == len(transcript) - 1) or (transcript[i + 1].start - cue.end) >= 0.35
+        is_pause = (i == len(transcript) - 1) or (transcript[i + 1].start - cue.end) >= 0.40
         ends_sentence = cue.text.rstrip().endswith((".", "!", "?", "…"))
         if is_pause or ends_sentence:
-            weighted_dist = dist * (0.6 if ends_sentence else 0.85)
-            if weighted_dist < best_e_dist and cue.end - best_s >= 3.0:
+            weighted_dist = dist * (0.52 if ends_sentence else 0.82)
+            if weighted_dist < best_e_score and cue.end - best_s >= 3.0:
                 best_e = cue.end
-                best_e_dist = weighted_dist
+                best_e_score = weighted_dist
 
     best_s = max(0.0, min(duration - 2.0, best_s))
     best_e = max(best_s + 2.5, min(duration, best_e))
@@ -729,23 +744,33 @@ def _build_gemini_response_schema() -> dict:
     }
 
 
-async def analyze_with_gemini(
+def _extract_json_object(raw_text: str) -> dict:
+    """Robustly extract a JSON object from LLM text (handles <think> blocks and markdown code fences)."""
+    txt = (raw_text or "").strip()
+    txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.DOTALL | re.IGNORECASE).strip()
+    txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE).strip()
+    try:
+        return json.loads(txt)
+    except Exception:
+        first_brace = txt.find("{")
+        last_brace = txt.rfind("}")
+        if first_brace >= 0 and last_brace > first_brace:
+            return json.loads(txt[first_brace : last_brace + 1])
+        raise
+
+
+def _build_ai_analysis_prompt(
     video: VideoMeta,
     transcript: list[TranscriptCue],
     heatmap: list[HeatmapPoint],
     chapters: list[ChapterInfo],
-    target_duration: int,
-    api_key: str,
-    model: str = DEFAULT_GEMINI_MODEL,
-    shorts_count: int = 1,
-    niche_preset: str = "general",
-    custom_prompt: Optional[str] = None,
-) -> tuple[str, str, list[ClipSegment], list[ShortPack]]:
-    max_total = min(60, max(15, target_duration))
-    requested_packs = max(1, min(5, int(shorts_count or 1)))
-    if video.duration <= max_total * 1.2:
-        requested_packs = 1
-
+    max_total: int,
+    requested_packs: int,
+    niche_preset: str,
+    custom_prompt: Optional[str],
+    pacing_mode: str = "story",
+    compact_limit: int = 28000,
+) -> str:
     heatmap_summary = ""
     if heatmap:
         top_pts = sorted(heatmap, key=lambda p: p.value, reverse=True)[:10]
@@ -760,19 +785,30 @@ async def analyze_with_gemini(
             f"- [{c.start_time:.0f}s-{c.end_time:.0f}s] {c.title}" for c in chapters[:25]
         )
 
-    compact_tx = _build_compact_transcript(transcript)
+    compact_tx = _build_compact_transcript(transcript, max_chars=compact_limit)
+
+    if pacing_mode == "story":
+        structure_hint = (
+            f"Каждый ролик — это ОДНА цельная, связная сюжетная сцена (1 непрерывный фрагмент "
+            f"длительностью от {max(20, max_total - 14)} до {max_total} секунд, БЕЗ рваных прыжков между разными сценами), "
+            f"с сильным началом предложения и завершённой развязкой."
+        )
+    else:
+        structure_hint = (
+            f"Каждый ролик состоит из 2–3 самых ярких фрагментов суммарной длительностью "
+            f"от {max(15, max_total - 15)} до {max_total} секунд."
+        )
 
     pack_instruction = (
-        f"Подбери ровно 1 самый сильный ролик Shorts (из 1–4 фрагментов) длительностью до {max_total} секунд."
+        f"Подбери ровно 1 самый сильный ролик Shorts. {structure_hint}"
         if requested_packs == 1
         else (
             f"Подбери {requested_packs} РАЗНЫХ, НЕПЕРЕСЕКАЮЩИХСЯ по смыслу и таймкодам роликов Shorts "
-            f"(отсортируй от самого вирального к менее виральному). Каждый ролик состоит из 1–3 фрагментов "
-            f"суммарной длительностью до {max_total} секунд."
+            f"(отсортируй от самого вирального к менее виральному). {structure_hint}"
         )
     )
 
-    heatmap_line = f"- Пики интереса зрителей (Most Replayed): {heatmap_summary}" if heatmap_summary else ""
+    heatmap_line = f"- Пики интереса зрителей (Most Replayed / аудио-пики): {heatmap_summary}" if heatmap_summary else ""
     chapters_line = f"- Главы видео:\n{chapters_summary}" if chapters_summary else ""
 
     preset_info = NICHE_PRESETS.get(niche_preset, NICHE_PRESETS["general"])
@@ -781,7 +817,7 @@ async def analyze_with_gemini(
         niche_guidance = f"{niche_guidance} Дополнительно: {custom_prompt.strip()}"
     style_line = f"\nСтиль / фокус канала: {niche_guidance}" if niche_guidance else ""
 
-    prompt = f"""Ты опытный режиссёр монтажа и SMM-продюсер YouTube Shorts / Reels / TikTok.
+    return f"""Ты опытный режиссёр монтажа и SMM-продюсер YouTube Shorts / Reels / TikTok.
 Проанализируй это видео. {pack_instruction}{style_line}
 
 Метаданные видео:
@@ -795,77 +831,26 @@ async def analyze_with_gemini(
 {compact_tx if compact_tx else '(Субтитры отсутствуют — ориентируйся на название, главы и пики интереса.)'}
 
 Правила выбора:
-1. Первый фрагмент каждого ролика должен быть сильным хуком (интрига, вопрос, неожиданный факт или кульминация).
-2. Выбирай завершённые мысли — не обрывай предложения на полуслове.
-3. Избегай рекламы, спонсорских вставок, «подписывайтесь на канал» и пустых пауз.
-4. Суммарная длительность фрагментов внутри одного ролика: от {max(12, max_total - 15)} до {max_total} секунд (если видео само короче {max_total} сек, верни 1 ролик с 1 фрагментом).
+1. Начало каждого ролика должно быть сильным хуком (интрига, вопрос, конфликт, неожиданный поворот или шутка).
+2. Выбирай завершённые мысли — НИКОГДА не обрывай предложения на полуслове.
+3. Избегай вступлений («всем привет»), рекламы и пустых пауз.
+4. Суммарная длительность фрагментов внутри одного ролика: от {max(15, max_total - 15)} до {max_total} секунд (если видео короче {max_total} сек, верни 1 ролик с 1 фрагментом).
 5. Таймкоды start и end указывай в секундах (числа), строго в пределах от 0 до {video.duration:.1f}.
-6. Для каждого ролика напиши цепляющий short_title (до 60 символов), короткое описание (description), 4–7 релевантных хэштегов (hashtags, начиная с #), вовлекающий закреплённый комментарий-вопрос (pinned_comment) и подробную честную оценку потенциала залёта viral_metrics по 100-балльной шкале (где 100 — максимум): overall_score (0–100), viral_probability (вероятность залёта в %, 1–99), hook_score (сила первых 3 сек), interest_score (интерес аудитории), engagement_score (вовлечённость / комменты / репосты), retention_score (удержание и динамика), emotion_score (эмоциональный заряд), payoff_score (сильный финал/развязка), короткий verdict, 2–3 strengths и 2–3 конкретных совета improvements.
-7. Все тексты пиши на русском языке и верни строго валидный JSON по заданной схеме."""
+6. Для каждого ролика напиши цепляющий short_title (до 56 символов, как кликбейтный заголовок Shorts), короткое описание (description), 4–7 хэштегов (hashtags, начиная с #), вовлекающий закреплённый комментарий-вопрос (pinned_comment) и подробную оценку viral_metrics (0–100: overall_score, viral_probability, hook_score, interest_score, engagement_score, retention_score, emotion_score, payoff_score, verdict, strengths[], improvements[]).
+7. Все тексты пиши на русском языке и верни СТРОГО валидный JSON с ключами: overall_summary, shorts: [{{short_title, summary, description, hashtags, pinned_comment, viral_metrics, clips: [{{start, end, title, reason, score}}]}}]."""
 
-    models_to_try = [model]
-    for fallback in (DEFAULT_GEMINI_MODEL, "gemini-3.5-flash-lite"):
-        if fallback not in models_to_try:
-            models_to_try.append(fallback)
 
-    last_error: Optional[Exception] = None
-    data: Optional[dict] = None
-    schema = _build_gemini_response_schema()
-
-    async with httpx.AsyncClient(timeout=55.0) as client:
-        for mdl in models_to_try:
-            url = "https://generativelanguage.googleapis.com/v1/interactions"
-            payload = {
-                "model": mdl,
-                "input": prompt,
-                "store": False,
-                "generation_config": {"temperature": 0.4},
-                "response_format": {
-                    "type": "text",
-                    "mime_type": "application/json",
-                    "schema": schema,
-                },
-            }
-            headers = {
-                "Content-Type": "application/json",
-                "x-goog-api-key": api_key,
-            }
-            for attempt in range(2):
-                try:
-                    resp = await client.post(url, headers=headers, json=payload)
-                    if resp.status_code == 200:
-                        body = resp.json()
-                        raw_text = _extract_interaction_text(body)
-                        if raw_text:
-                            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip())
-                            data = json.loads(cleaned)
-                            break
-                        last_error = RuntimeError(f"Gemini API ({mdl}) вернул пустой ответ.")
-                        break
-                    elif resp.status_code in (429, 503) and attempt == 0:
-                        await asyncio.sleep(1.5)
-                        continue
-                    else:
-                        err_msg = resp.text[:260]
-                        last_error = RuntimeError(f"Gemini API ({mdl}) вернул {resp.status_code}: {err_msg}")
-                        if resp.status_code in (400, 401, 403):
-                            break
-                        break
-                except Exception as exc:
-                    last_error = exc
-                    if attempt == 0:
-                        await asyncio.sleep(1.0)
-            if data is not None:
-                break
-            if isinstance(last_error, RuntimeError) and any(c in str(last_error) for c in (" 400:", " 401:", " 403:")):
-                break
-
-    if not data:
-        raise RuntimeError(str(last_error or "Gemini не вернул корректный ответ."))
-
+def _parse_ai_packs_from_data(
+    data: dict,
+    video: VideoMeta,
+    transcript: list[TranscriptCue],
+    heatmap: list[HeatmapPoint],
+    max_total: int,
+    requested_packs: int,
+    niche_preset: str,
+) -> tuple[str, str, list[ClipSegment], list[ShortPack]]:
     raw_shorts = data.get("shorts")
     if not isinstance(raw_shorts, list) or not raw_shorts:
-        # Backward safety if model returned flat clips
         if isinstance(data.get("clips"), list) and data["clips"]:
             raw_shorts = [
                 {
@@ -876,7 +861,7 @@ async def analyze_with_gemini(
                 }
             ]
         else:
-            raise RuntimeError(str(last_error or "Gemini не вернул список шортсов."))
+            raise RuntimeError("ИИ не вернул список шортсов.")
 
     packs: list[ShortPack] = []
     for idx, sh in enumerate(raw_shorts[:requested_packs]):
@@ -938,12 +923,280 @@ async def analyze_with_gemini(
         raise RuntimeError("Не удалось извлечь корректные таймкоды из ответа ИИ.")
 
     packs.sort(key=lambda p: p.score, reverse=True)
-
     overall_summary = str(
         data.get("overall_summary") or f"ИИ подготовил {len(packs)} вариант(ов) шортсов из «{video.title}»."
     ).strip()
     primary = packs[0]
     return primary.short_title, overall_summary, primary.clips, packs
+
+
+def _normalize_local_llm_base(base_url: str) -> str:
+    cleaned = (base_url or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    if not cleaned.startswith(("http://", "https://")):
+        cleaned = "http://" + cleaned
+    if cleaned.endswith("/chat/completions"):
+        cleaned = cleaned[: -len("/chat/completions")]
+    if cleaned.endswith("/models"):
+        cleaned = cleaned[: -len("/models")]
+    if not cleaned.endswith("/v1"):
+        cleaned = cleaned + "/v1"
+    return cleaned
+
+
+async def probe_local_llm(base_url: Optional[str] = None) -> dict:
+    """
+    Probe local OpenAI-compatible LLM servers (Ollama :11434 / LM Studio :1234 / custom URL)
+    and return available model IDs without blocking.
+    """
+    candidates: list[tuple[str, str]] = []
+    if base_url and base_url.strip():
+        norm = _normalize_local_llm_base(base_url)
+        prov = "ollama" if ":11434" in norm else ("lmstudio" if ":1234" in norm else "openai_compat")
+        candidates.append((prov, norm))
+    else:
+        candidates = [
+            ("ollama", "http://127.0.0.1:11434/v1"),
+            ("lmstudio", "http://127.0.0.1:1234/v1"),
+        ]
+
+    async with httpx.AsyncClient(timeout=2.8) as client:
+        for provider, v1_url in candidates:
+            models: list[str] = []
+            try:
+                resp = await client.get(f"{v1_url}/models")
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    for item in payload.get("data") or []:
+                        mid = str(item.get("id") or "").strip()
+                        if mid and mid not in models:
+                            models.append(mid)
+            except Exception:
+                pass
+
+            if not models and provider == "ollama":
+                try:
+                    ollama_root = v1_url[:-3] if v1_url.endswith("/v1") else v1_url
+                    resp = await client.get(f"{ollama_root}/api/tags")
+                    if resp.status_code == 200:
+                        for item in (resp.json().get("models") or []):
+                            mid = str(item.get("name") or "").strip()
+                            if mid and mid not in models:
+                                models.append(mid)
+                except Exception:
+                    pass
+
+            if models:
+                return {
+                    "available": True,
+                    "provider": provider,
+                    "url": v1_url,
+                    "models": models,
+                }
+
+    return {
+        "available": False,
+        "provider": "none",
+        "url": _normalize_local_llm_base(base_url or "") if base_url else "",
+        "models": [],
+    }
+
+
+async def analyze_with_local_llm(
+    video: VideoMeta,
+    transcript: list[TranscriptCue],
+    heatmap: list[HeatmapPoint],
+    chapters: list[ChapterInfo],
+    target_duration: int,
+    base_url: str,
+    model: Optional[str] = None,
+    shorts_count: int = 1,
+    niche_preset: str = "general",
+    custom_prompt: Optional[str] = None,
+    pacing_mode: str = "story",
+) -> tuple[str, str, list[ClipSegment], list[ShortPack]]:
+    """Run 100% free semantic Shorts analysis on local Ollama / LM Studio (OpenAI-compatible API)."""
+    v1_url = _normalize_local_llm_base(base_url)
+    if not v1_url:
+        raise RuntimeError("Не указан URL локального ИИ (Ollama / LM Studio).")
+
+    chosen_model = (model or "").strip()
+    if not chosen_model:
+        probe = await probe_local_llm(v1_url)
+        if probe["available"] and probe["models"]:
+            chosen_model = probe["models"][0]
+        else:
+            raise RuntimeError(f"Локальный ИИ по адресу {v1_url} недоступен или нет установленных моделей.")
+
+    max_total = min(60, max(15, target_duration))
+    requested_packs = max(1, min(5, int(shorts_count or 1)))
+    if video.duration <= max_total * 1.2:
+        requested_packs = 1
+
+    prompt = _build_ai_analysis_prompt(
+        video=video,
+        transcript=transcript,
+        heatmap=heatmap,
+        chapters=chapters,
+        max_total=max_total,
+        requested_packs=requested_packs,
+        niche_preset=niche_preset,
+        custom_prompt=custom_prompt,
+        pacing_mode=pacing_mode,
+        compact_limit=14000,
+    )
+
+    chat_url = f"{v1_url}/chat/completions"
+    base_payload: dict = {
+        "model": chosen_model,
+        "messages": [
+            {"role": "system", "content": "Ты режиссёр вирусных Shorts. Отвечай строго одним валидным JSON-объектом на русском языке без пояснений."},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.35,
+    }
+
+    raw_text = ""
+    last_err: Optional[str] = None
+    async with httpx.AsyncClient(timeout=75.0) as client:
+        for use_json_mode in (True, False):
+            payload = dict(base_payload)
+            if use_json_mode:
+                payload["response_format"] = {"type": "json_object"}
+            try:
+                resp = await client.post(chat_url, json=payload)
+                if resp.status_code == 200:
+                    body = resp.json()
+                    choices = body.get("choices") or []
+                    if choices:
+                        raw_text = str((choices[0].get("message") or {}).get("content") or "").strip()
+                    if raw_text:
+                        break
+                    last_err = "Пустой ответ от локального ИИ."
+                else:
+                    last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                    if resp.status_code in (400, 422) and use_json_mode:
+                        continue
+                    break
+            except Exception as exc:
+                last_err = str(exc)
+                break
+
+    if not raw_text:
+        raise RuntimeError(f"Локальный ИИ ({chosen_model}) не ответил: {last_err}")
+
+    data = _extract_json_object(raw_text)
+    return _parse_ai_packs_from_data(
+        data=data,
+        video=video,
+        transcript=transcript,
+        heatmap=heatmap,
+        max_total=max_total,
+        requested_packs=requested_packs,
+        niche_preset=niche_preset,
+    )
+
+
+async def analyze_with_gemini(
+    video: VideoMeta,
+    transcript: list[TranscriptCue],
+    heatmap: list[HeatmapPoint],
+    chapters: list[ChapterInfo],
+    target_duration: int,
+    api_key: str,
+    model: str = DEFAULT_GEMINI_MODEL,
+    shorts_count: int = 1,
+    niche_preset: str = "general",
+    custom_prompt: Optional[str] = None,
+    pacing_mode: str = "story",
+) -> tuple[str, str, list[ClipSegment], list[ShortPack]]:
+    max_total = min(60, max(15, target_duration))
+    requested_packs = max(1, min(5, int(shorts_count or 1)))
+    if video.duration <= max_total * 1.2:
+        requested_packs = 1
+
+    prompt = _build_ai_analysis_prompt(
+        video=video,
+        transcript=transcript,
+        heatmap=heatmap,
+        chapters=chapters,
+        max_total=max_total,
+        requested_packs=requested_packs,
+        niche_preset=niche_preset,
+        custom_prompt=custom_prompt,
+        pacing_mode=pacing_mode,
+        compact_limit=28000,
+    )
+
+    models_to_try = [model]
+    for fallback in (DEFAULT_GEMINI_MODEL, "gemini-3.5-flash-lite"):
+        if fallback not in models_to_try:
+            models_to_try.append(fallback)
+
+    last_error: Optional[Exception] = None
+    data: Optional[dict] = None
+    schema = _build_gemini_response_schema()
+
+    async with httpx.AsyncClient(timeout=55.0) as client:
+        for mdl in models_to_try:
+            url = "https://generativelanguage.googleapis.com/v1/interactions"
+            payload = {
+                "model": mdl,
+                "input": prompt,
+                "store": False,
+                "generation_config": {"temperature": 0.4},
+                "response_format": {
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": schema,
+                },
+            }
+            headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            }
+            for attempt in range(2):
+                try:
+                    resp = await client.post(url, headers=headers, json=payload)
+                    if resp.status_code == 200:
+                        body = resp.json()
+                        raw_text = _extract_interaction_text(body)
+                        if raw_text:
+                            data = _extract_json_object(raw_text)
+                            break
+                        last_error = RuntimeError(f"Gemini API ({mdl}) вернул пустой ответ.")
+                        break
+                    elif resp.status_code in (429, 503) and attempt == 0:
+                        await asyncio.sleep(1.5)
+                        continue
+                    else:
+                        err_msg = resp.text[:260]
+                        last_error = RuntimeError(f"Gemini API ({mdl}) вернул {resp.status_code}: {err_msg}")
+                        if resp.status_code in (400, 401, 403):
+                            break
+                        break
+                except Exception as exc:
+                    last_error = exc
+                    if attempt == 0:
+                        await asyncio.sleep(1.0)
+            if data is not None:
+                break
+            if isinstance(last_error, RuntimeError) and any(c in str(last_error) for c in (" 400:", " 401:", " 403:")):
+                break
+
+    if not data:
+        raise RuntimeError(str(last_error or "Gemini не вернул корректный ответ."))
+
+    return _parse_ai_packs_from_data(
+        data=data,
+        video=video,
+        transcript=transcript,
+        heatmap=heatmap,
+        max_total=max_total,
+        requested_packs=requested_packs,
+        niche_preset=niche_preset,
+    )
 
 
 def _score_local_candidates(
@@ -1097,8 +1350,13 @@ def analyze_locally(
     target_duration: int,
     shorts_count: int = 1,
     niche_preset: str = "general",
+    pacing_mode: str = "story",
 ) -> tuple[str, str, list[ClipSegment], list[ShortPack]]:
-    """Heuristic local highlight detector supporting 1..5 non-overlapping Shorts packs."""
+    """
+    Heuristic local highlight detector supporting 1..5 non-overlapping Shorts packs.
+    - pacing_mode='story' (default): 1 coherent continuous scene per Short snapped to sentence boundaries.
+    - pacing_mode='montage': 2-3 fast highlight cuts combined into one Short.
+    """
     duration = video.duration
     max_total = float(min(60, max(15, target_duration)))
     requested_packs = max(1, min(5, int(shorts_count or 1)))
@@ -1136,10 +1394,14 @@ def analyze_locally(
         )
         return short_title, summary, [clip], [pack]
 
-    desired_clips_per_pack = 3 if max_total >= 40 else 2
-    if duration < 90:
-        desired_clips_per_pack = 2
-    window_len = max(12.0, min(22.0, max_total / desired_clips_per_pack))
+    if pacing_mode == "montage":
+        desired_clips_per_pack = 3 if max_total >= 40 else 2
+        if duration < 90:
+            desired_clips_per_pack = 2
+        window_len = max(12.0, min(22.0, max_total / desired_clips_per_pack))
+    else:
+        desired_clips_per_pack = 1
+        window_len = max(20.0, min(max_total - 1.5, max_total * 0.90))
 
     # Cap pack count based on video duration
     max_possible_packs = max(1, int(duration // max(18.0, max_total * 0.7)))
@@ -1151,13 +1413,13 @@ def analyze_locally(
         heatmap=heatmap,
         chapters=chapters,
         window_len=window_len,
-        desired_total_windows=effective_packs * desired_clips_per_pack,
+        desired_total_windows=max(effective_packs * desired_clips_per_pack, effective_packs * 2),
     )
 
     max_raw = max(c["raw_score"] for c in candidates) or 1.0
     min_raw = min(c["raw_score"] for c in candidates)
     spread = max(1.0, max_raw - min_raw)
-    min_gap = max(2.5, min(10.0, duration * 0.025))
+    min_gap = max(5.0 if pacing_mode == "story" else 2.5, min(14.0, duration * 0.028))
 
     global_used: list[tuple[float, float]] = []
     packs: list[ShortPack] = []
@@ -1331,11 +1593,17 @@ async def analyze_video(
     custom_prompt: Optional[str] = None,
     gemini_api_key: Optional[str] = None,
     gemini_model: str = DEFAULT_GEMINI_MODEL,
+    local_llm_url: Optional[str] = None,
+    local_llm_model: Optional[str] = None,
+    pacing_mode: str = "story",
 ) -> tuple[str, Optional[str], str, str, list[ClipSegment], list[ShortPack]]:
     """
     Returns: (analysis_mode_used, notice, short_title, overall_summary, clips, shorts_packs)
+    Priority in 'auto' mode: Gemini API key -> Local LLM (Ollama/LM Studio) -> Local smart analyzer.
     """
     effective_key = (gemini_api_key or "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+    effective_local_url = (local_llm_url or "").strip() or os.environ.get("CLIPPULSE_LOCAL_LLM_URL", "").strip()
+    effective_local_model = (local_llm_model or "").strip() or os.environ.get("CLIPPULSE_LOCAL_LLM_MODEL", "").strip()
     resolved_model, model_notice = normalize_gemini_model(gemini_model)
 
     if mode in ("auto", "ai") and effective_key:
@@ -1351,9 +1619,28 @@ async def analyze_video(
                 shorts_count=shorts_count,
                 niche_preset=niche_preset,
                 custom_prompt=custom_prompt,
+                pacing_mode=pacing_mode,
             )
             return "ai", model_notice, short_title, summary, clips, packs
         except Exception as exc:
+            if mode == "auto" and effective_local_url:
+                try:
+                    short_title, summary, clips, packs = await analyze_with_local_llm(
+                        video=video,
+                        transcript=transcript,
+                        heatmap=heatmap,
+                        chapters=chapters,
+                        target_duration=target_duration,
+                        base_url=effective_local_url,
+                        model=effective_local_model or None,
+                        shorts_count=shorts_count,
+                        niche_preset=niche_preset,
+                        custom_prompt=custom_prompt,
+                        pacing_mode=pacing_mode,
+                    )
+                    return "local_llm", f"Gemini недоступен — использован локальный ИИ ({effective_local_model or effective_local_url}).", short_title, summary, clips, packs
+                except Exception:
+                    pass
             short_title, summary, clips, packs = analyze_locally(
                 video=video,
                 transcript=transcript,
@@ -1362,6 +1649,7 @@ async def analyze_video(
                 target_duration=target_duration,
                 shorts_count=shorts_count,
                 niche_preset=niche_preset,
+                pacing_mode=pacing_mode,
             )
             prefix = "ИИ-анализ не сработал" if mode == "ai" else "Переключение на локальный анализ"
             return (
@@ -1373,9 +1661,47 @@ async def analyze_video(
                 packs,
             )
 
+    if mode in ("auto", "local_llm") and effective_local_url:
+        try:
+            short_title, summary, clips, packs = await analyze_with_local_llm(
+                video=video,
+                transcript=transcript,
+                heatmap=heatmap,
+                chapters=chapters,
+                target_duration=target_duration,
+                base_url=effective_local_url,
+                model=effective_local_model or None,
+                shorts_count=shorts_count,
+                niche_preset=niche_preset,
+                custom_prompt=custom_prompt,
+                pacing_mode=pacing_mode,
+            )
+            return "local_llm", f"Использован бесплатный локальный ИИ ({effective_local_model or effective_local_url}).", short_title, summary, clips, packs
+        except Exception as exc:
+            short_title, summary, clips, packs = analyze_locally(
+                video=video,
+                transcript=transcript,
+                heatmap=heatmap,
+                chapters=chapters,
+                target_duration=target_duration,
+                shorts_count=shorts_count,
+                niche_preset=niche_preset,
+                pacing_mode=pacing_mode,
+            )
+            return (
+                "local",
+                f"Локальный ИИ недоступен ({exc}) — использован быстрый локальный анализ.",
+                short_title,
+                summary,
+                clips,
+                packs,
+            )
+
     notice = None
     if mode == "ai" and not effective_key:
-        notice = "API-ключ Gemini не задан — выполнен локальный анализ. Добавьте ключ в настройках для ИИ-режима."
+        notice = "API-ключ Gemini не задан — выполнен локальный анализ. Добавьте ключ или локальный ИИ (Ollama) в настройках."
+    elif mode == "local_llm" and not effective_local_url:
+        notice = "Адрес локального ИИ (Ollama / LM Studio) не указан в настройках — выполнен локальный анализ."
 
     short_title, summary, clips, packs = analyze_locally(
         video=video,
@@ -1385,6 +1711,7 @@ async def analyze_video(
         target_duration=target_duration,
         shorts_count=shorts_count,
         niche_preset=niche_preset,
+        pacing_mode=pacing_mode,
     )
     return "local", notice, short_title, summary, clips, packs
 
@@ -1402,8 +1729,10 @@ async def score_short_cut(
     mode: str = "auto",
     gemini_api_key: Optional[str] = None,
     gemini_model: str = DEFAULT_GEMINI_MODEL,
+    local_llm_url: Optional[str] = None,
+    local_llm_model: Optional[str] = None,
 ) -> ViralMetrics:
-    """Evaluate any edited Short cut on a 0–100 viral scale (Gemini AI when available, else local engine)."""
+    """Evaluate any edited Short cut on a 0–100 viral scale (Gemini AI or Local LLM when available, else local engine)."""
     local_vm = compute_local_viral_metrics(
         video=video,
         clips=clips,
@@ -1417,7 +1746,12 @@ async def score_short_cut(
     )
 
     effective_key = (gemini_api_key or "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
-    if mode not in ("auto", "ai") or not effective_key:
+    effective_local_url = (local_llm_url or "").strip() or os.environ.get("CLIPPULSE_LOCAL_LLM_URL", "").strip()
+    effective_local_model = (local_llm_model or "").strip() or os.environ.get("CLIPPULSE_LOCAL_LLM_MODEL", "").strip()
+
+    use_gemini = mode in ("auto", "ai") and bool(effective_key)
+    use_local_llm = (not use_gemini) and mode in ("auto", "local_llm") and bool(effective_local_url)
+    if not use_gemini and not use_local_llm:
         return local_vm
 
     active = [c for c in clips if c.enabled and c.end > c.start + 0.3]
@@ -1460,28 +1794,51 @@ async def score_short_cut(
 Верни строго валидный JSON по схеме."""
 
     try:
-        async with httpx.AsyncClient(timeout=35.0) as client:
-            resp = await client.post(
-                "https://generativelanguage.googleapis.com/v1/interactions",
-                headers={"Content-Type": "application/json", "x-goog-api-key": effective_key},
-                json={
-                    "model": resolved_model,
-                    "input": prompt,
-                    "store": False,
-                    "generation_config": {"temperature": 0.3},
-                    "response_format": {
-                        "type": "text",
-                        "mime_type": "application/json",
-                        "schema": _viral_metrics_json_schema(),
+        if use_gemini:
+            async with httpx.AsyncClient(timeout=35.0) as client:
+                resp = await client.post(
+                    "https://generativelanguage.googleapis.com/v1/interactions",
+                    headers={"Content-Type": "application/json", "x-goog-api-key": effective_key},
+                    json={
+                        "model": resolved_model,
+                        "input": prompt,
+                        "store": False,
+                        "generation_config": {"temperature": 0.3},
+                        "response_format": {
+                            "type": "text",
+                            "mime_type": "application/json",
+                            "schema": _viral_metrics_json_schema(),
+                        },
                     },
-                },
-            )
-            if resp.status_code == 200:
-                raw_text = _extract_interaction_text(resp.json())
-                if raw_text:
-                    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip())
-                    parsed = json.loads(cleaned)
-                    return _parse_ai_viral_metrics(parsed, local_vm)
+                )
+                if resp.status_code == 200:
+                    raw_text = _extract_interaction_text(resp.json())
+                    if raw_text:
+                        return _parse_ai_viral_metrics(_extract_json_object(raw_text), local_vm)
+        elif use_local_llm:
+            v1_url = _normalize_local_llm_base(effective_local_url)
+            chosen = effective_local_model
+            if not chosen:
+                pr = await probe_local_llm(v1_url)
+                chosen = pr["models"][0] if pr["available"] and pr["models"] else ""
+            if chosen:
+                async with httpx.AsyncClient(timeout=35.0) as client:
+                    resp = await client.post(
+                        f"{v1_url}/chat/completions",
+                        json={
+                            "model": chosen,
+                            "messages": [
+                                {"role": "system", "content": "Отвечай строго одним валидным JSON-объектом."},
+                                {"role": "user", "content": prompt},
+                            ],
+                            "temperature": 0.3,
+                        },
+                    )
+                    if resp.status_code == 200:
+                        choices = resp.json().get("choices") or []
+                        raw_text = str((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+                        if raw_text:
+                            return _parse_ai_viral_metrics(_extract_json_object(raw_text), local_vm)
     except Exception:
         pass
 

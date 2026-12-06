@@ -17,6 +17,7 @@ import httpx
 import imageio_ffmpeg
 import yt_dlp
 
+from .cancel_registry import CANCEL_REGISTRY, JobCancelledError
 from .models import (
     SUPPORTED_COOKIE_BROWSERS,
     CacheStats,
@@ -613,6 +614,7 @@ def download_video_cached(
     cookies_browser: Optional[str] = None,
     proxy_url: Optional[str] = None,
     cookies_file: Optional[Path] = None,
+    cancel_key: Optional[str] = None,
 ) -> Path:
     """Download full video into cache_dir/{video_id}.mp4 (reuses existing cache, thread-safe)."""
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -634,6 +636,8 @@ def download_video_cached(
         stream_state = {"done_count": 0}
 
         def hook(d: dict[str, Any]) -> None:
+            if cancel_key and CANCEL_REGISTRY.is_cancelled(cancel_key):
+                raise JobCancelledError("Загрузка отменена пользователем.")
             if not progress_cb:
                 return
             status = d.get("status")
@@ -823,6 +827,7 @@ def _download_single_segment(
     ffmpeg_exe: str,
     http_proxy: Optional[str] = None,
     cancel_event: Optional[threading.Event] = None,
+    cancel_key: Optional[str] = None,
     rw_timeout_sec: int = 10,
     hard_timeout_sec: Optional[int] = None,
 ) -> Path:
@@ -890,14 +895,15 @@ def _download_single_segment(
             encoding="utf-8",
             errors="replace",
         )
+        CANCEL_REGISTRY.register_process(cancel_key, proc)
         deadline = time.monotonic() + timeout_s
         stderr_text = ""
         try:
             while True:
-                if cancel_event is not None and cancel_event.is_set():
+                if (cancel_event is not None and cancel_event.is_set()) or (cancel_key and CANCEL_REGISTRY.is_cancelled(cancel_key)):
                     proc.kill()
                     proc.wait(timeout=3)
-                    raise RuntimeError("Скачивание сегмента отменено.")
+                    raise JobCancelledError("Скачивание сегмента отменено.")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     proc.kill()
@@ -920,6 +926,9 @@ def _download_single_segment(
             except OSError:
                 pass
             raise
+
+        finally:
+            CANCEL_REGISTRY.unregister_process(cancel_key, proc)
 
         if proc.returncode != 0 or not temp_mp4.exists() or temp_mp4.stat().st_size <= 30_000:
             err_tail = (stderr_text or "").strip()[-240:]
@@ -966,6 +975,7 @@ def download_clips_media(
     cookies_browser: Optional[str] = None,
     proxy_url: Optional[str] = None,
     cookies_file: Optional[Path] = None,
+    cancel_key: Optional[str] = None,
 ) -> list[tuple[Path, float, float]]:
     """
     Prepare local media sources for each clip.
@@ -1035,6 +1045,7 @@ def download_clips_media(
                             ffmpeg_exe,
                             http_proxy=http_proxy,
                             cancel_event=cancel_event,
+                            cancel_key=cancel_key,
                         ): (idx, r_start, r_end)
                         for idx, (r_start, r_end) in enumerate(ranges)
                     }
@@ -1075,10 +1086,18 @@ def download_clips_media(
                 if progress_cb:
                     progress_cb(46, f"Отрезки готовы ({len(ranges)} шт.) — запуск рендера...")
                 return mapped
+            except JobCancelledError:
+                cancel_event.set()
+                raise
             except Exception:
                 cancel_event.set()
+                if cancel_key and CANCEL_REGISTRY.is_cancelled(cancel_key):
+                    raise JobCancelledError("Загрузка отменена пользователем.")
                 if progress_cb:
                     progress_cb(10, "Переход на прямое скачивание видео...")
+
+    if cancel_key and CANCEL_REGISTRY.is_cancelled(cancel_key):
+        raise JobCancelledError("Загрузка отменена пользователем.")
 
     full_path = download_video_cached(
         url=url,
@@ -1088,6 +1107,7 @@ def download_clips_media(
         cookies_browser=cookies_browser,
         proxy_url=proxy_url,
         cookies_file=cookies_file,
+        cancel_key=cancel_key,
     )
     return [(full_path, float(c.start), float(c.end)) for c in clips]
 
@@ -1100,6 +1120,7 @@ def download_audio_cached(
     cookies_browser: Optional[str] = None,
     proxy_url: Optional[str] = None,
     cookies_file: Optional[Path] = None,
+    cancel_key: Optional[str] = None,
 ) -> Path:
     """Download compact audio-only track for Whisper transcription (reuses full video if cached)."""
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1123,6 +1144,8 @@ def download_audio_cached(
         outtmpl = str(cache_dir / f"{safe_id}_audio.%(ext)s")
 
         def hook(d: dict[str, Any]) -> None:
+            if cancel_key and CANCEL_REGISTRY.is_cancelled(cancel_key):
+                raise JobCancelledError("Загрузка отменена пользователем.")
             if not progress_cb:
                 return
             if d.get("status") == "downloading":

@@ -1559,3 +1559,293 @@ def test_corrupted_cache_auto_purge_and_word_boundary_description(tmp_path: Path
     # Pad size check only requires valid video > 100KB or check direct duration helper
     if valid_mp4.stat().st_size > 100_000:
         assert ys._find_cached_full_media(tmp_path, "goodvid123", get_ffmpeg_exe()) == valid_mp4
+
+
+def test_story_mode_vs_montage_and_sentence_snapping():
+    # Verify sentence boundary snapping prefers uppercase sentence start after '.' over lowercase continuation
+    tx = [
+        TranscriptCue(start=8.0, end=10.2, text="Это конец прошлой мысли."),
+        TranscriptCue(start=10.4, end=13.0, text="Главный секрет победы начинается здесь!"),
+        TranscriptCue(start=13.1, end=15.0, text="сожалению это середина фразы"),
+        TranscriptCue(start=15.1, end=18.5, text="и финал всей истории готов."),
+    ]
+    s, e = _snap_to_natural_boundaries(11.8, 17.8, tx, duration=60.0)
+    assert s == 10.4  # snapped cleanly to sentence start, NOT 13.1 lowercase fragment
+    assert e == 18.5
+
+    # Story mode produces 1 coherent continuous clip per Short; Montage mode produces multi-clip packs
+    video = VideoMeta(
+        video_id="story1",
+        url="https://www.youtube.com/watch?v=story1",
+        title="История одного матча",
+        channel="StoryCh",
+        duration=360.0,
+        thumbnail="",
+        has_transcript=True,
+    )
+    long_tx = [
+        TranscriptCue(start=float(i * 4), end=float(i * 4 + 3.6), text=f"Секрет номер {i}: невероятный поворот сюжета!")
+        for i in range(85)
+    ]
+    _, _, story_clips, story_packs = analyze_locally(
+        video=video,
+        transcript=long_tx,
+        heatmap=[],
+        chapters=[],
+        target_duration=45,
+        shorts_count=3,
+        pacing_mode="story",
+    )
+    assert len(story_packs) == 3
+    for pk in story_packs:
+        assert len(pk.clips) == 1
+        assert 22.0 <= (pk.clips[0].end - pk.clips[0].start) <= 45.5
+
+    _, _, _, montage_packs = analyze_locally(
+        video=video,
+        transcript=long_tx,
+        heatmap=[],
+        chapters=[],
+        target_duration=45,
+        shorts_count=2,
+        pacing_mode="montage",
+    )
+    assert len(montage_packs) == 2
+    assert any(len(pk.clips) >= 2 for pk in montage_packs)
+
+
+def test_audio_energy_peaks_and_clip_only_whisper(tmp_path: Path, monkeypatch):
+    from backend.silence_service import detect_audio_energy_peaks
+    import backend.whisper_service as ws
+
+    # 1) Synthesize 8s video: quiet 0..4s (0.04 amp), loud burst 4..6s (0.95 amp), quiet 6..8s
+    ffmpeg_exe = get_ffmpeg_exe()
+    peak_vid = tmp_path / "audio_peak.mp4"
+    cmd = [
+        ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15:duration=8",
+        "-f", "lavfi", "-i", "aevalsrc=0.04*sin(2*PI*300*t)+0.88*between(t\\,4\\,6)*sin(2*PI*650*t):s=48000:d=8",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "96k", str(peak_vid),
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    assert res.returncode == 0, res.stderr
+
+    pts = detect_audio_energy_peaks(ffmpeg_exe, peak_vid, duration=8.0, window_sec=2.0)
+    assert len(pts) >= 3
+    top_pt = max(pts, key=lambda p: p.value)
+    assert 3.5 <= top_pt.start_time <= 5.5
+    assert top_pt.value >= 0.85
+
+    # 2) Clip-only Whisper extracts tiny WAV and shifts word timestamps back to original timeline offset
+    class _FakeWord:
+        def __init__(self, start, end, word):
+            self.start, self.end, self.word = start, end, word
+
+    class _FakeSeg:
+        def __init__(self):
+            self.start, self.end, self.text = 0.2, 1.5, "Привет мир!"
+            self.words = [_FakeWord(0.2, 0.8, "Привет"), _FakeWord(0.85, 1.5, "мир!")]
+
+    class _FakeInfo:
+        language = "ru"
+
+    class _FakeModel:
+        def transcribe(self, wav_path, **kwargs):
+            assert Path(wav_path).exists() and Path(wav_path).stat().st_size > 1000
+            return [_FakeSeg()], _FakeInfo()
+
+    monkeypatch.setattr(ws, "_get_whisper_model", lambda size: _FakeModel())
+    lang, cues = ws.transcribe_clip_segments(
+        clip_entries=[(peak_vid, 1.0, 4.0, 120.0)],
+        ffmpeg_exe=ffmpeg_exe,
+        model_size="tiny",
+    )
+    assert lang == "ru"
+    assert len(cues) == 1
+    assert abs(cues[0].start - 120.2) < 0.05
+    assert abs(cues[0].words[1].start - 120.85) < 0.05
+
+
+def test_free_local_llm_json_extraction_and_analysis(monkeypatch):
+    import asyncio
+    import backend.analyzer as az
+
+    # Handles DeepSeek/Qwen <think> tags and markdown fences cleanly
+    parsed = az._extract_json_object('<think>reasoning here</think>\n```json\n{"ok": 42}\n```')
+    assert parsed == {"ok": 42}
+
+    fake_response_json = {
+        "choices": [
+            {
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "overall_summary": "Локальный ИИ выбрал 1 сюжетный шорт.",
+                            "shorts": [
+                                {
+                                    "short_title": "НЕВЕРОЯТНЫЙ ФИНАЛ МАТЧА!",
+                                    "summary": "Цельная сцена развязки",
+                                    "description": "Смотри до конца этот момент!",
+                                    "hashtags": ["#shorts", "#dota2"],
+                                    "pinned_comment": "А вы бы так смогли?",
+                                    "clips": [{"start": 10.0, "end": 42.0, "title": "Финал", "reason": "Кульминация", "score": 92}],
+                                    "viral_metrics": {
+                                        "overall_score": 89,
+                                        "viral_probability": 84,
+                                        "hook_score": 90,
+                                        "interest_score": 88,
+                                        "engagement_score": 86,
+                                        "retention_score": 91,
+                                        "emotion_score": 87,
+                                        "payoff_score": 92,
+                                        "verdict": "Топовый сюжетный момент!",
+                                        "strengths": ["Сильный хук"],
+                                        "improvements": ["Добавить музыку"],
+                                    },
+                                }
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                }
+            }
+        ]
+    }
+
+    class _MockResp:
+        status_code = 200
+        text = ""
+        def json(self):
+            return fake_response_json
+
+    class _MockClient:
+        def __init__(self, **kw):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *a):
+            return False
+        async def post(self, url, json=None, **kw):
+            assert url == "http://127.0.0.1:11434/v1/chat/completions"
+            assert json["model"] == "qwen2.5:7b"
+            return _MockResp()
+
+    monkeypatch.setattr(az.httpx, "AsyncClient", _MockClient)
+    video = VideoMeta(
+        video_id="llm1", url="https://www.youtube.com/watch?v=llm1",
+        title="Матч века", channel="Ch", duration=120.0, thumbnail="", has_transcript=True,
+    )
+    mode_used, notice, title, summary, clips, packs = asyncio.run(
+        az.analyze_video(
+            video=video,
+            transcript=[TranscriptCue(start=10.0, end=42.0, text="Невероятный финал матча!")],
+            heatmap=[],
+            chapters=[],
+            target_duration=45,
+            mode="auto",
+            local_llm_url="http://127.0.0.1:11434",
+            local_llm_model="qwen2.5:7b",
+            pacing_mode="story",
+        )
+    )
+    assert mode_used == "local_llm"
+    assert title == "НЕВЕРОЯТНЫЙ ФИНАЛ МАТЧА!"
+    assert len(packs) == 1 and len(packs[0].clips) == 1
+    assert packs[0].viral_metrics.overall_score == 89
+
+
+def test_cancel_registry_quick_rebuild_and_storage_management(tmp_path: Path, monkeypatch):
+    import sys
+    import backend.main as main_mod
+    from backend.cancel_registry import CancelRegistry
+
+    # 1) CancelRegistry kills active subprocesses and linked children immediately
+    reg = CancelRegistry()
+    reg.link("run_parent", "job_child")
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
+    reg.register_process("job_child", p)
+    t0 = time.monotonic()
+    killed = reg.cancel("run_parent")
+    assert killed == 1
+    assert reg.is_cancelled("job_child") is True
+    assert p.poll() is not None
+    assert (time.monotonic() - t0) < 3.0
+
+    # 2) Storage stats, upload auto-prune (>24h), outputs old cleanup, and 1-click quick rebuild E2E
+    monkeypatch.setattr(main_mod, "OUTPUT_DIR", tmp_path / "out")
+    monkeypatch.setattr(main_mod, "UPLOADS_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(main_mod, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(main_mod, "is_whisper_available", lambda: False)
+    for d in (main_mod.OUTPUT_DIR, main_mod.UPLOADS_DIR, main_mod.CACHE_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+    old_up = main_mod.UPLOADS_DIR / "stale_upload.mp4"
+    old_up.write_bytes(b"1" * 4096)
+    old_ts = time.time() - 30 * 3600
+    os.utime(old_up, (old_ts, old_ts))
+    fresh_up = main_mod.UPLOADS_DIR / "fresh_upload.mp4"
+    fresh_up.write_bytes(b"2" * 4096)
+
+    removed_up = main_mod._prune_old_uploads(max_age_hours=24.0)
+    assert removed_up == 1
+    assert not old_up.exists() and fresh_up.exists()
+
+    client = TestClient(app)
+    r_st = client.get("/api/storage")
+    assert r_st.status_code == 200
+    assert r_st.json()["uploads"]["file_count"] == 1
+
+    # Render a quick local Short via /api/render -> verify .req.json saved -> call /api/jobs/{id}/rebuild!
+    src = _create_synthetic_video(main_mod.UPLOADS_DIR / "loc_reb1.mp4", duration=3.5)
+    r_rend = client.post(
+        "/api/render",
+        json={
+            "url": "local://loc_reb1",
+            "video_id": "loc_reb1",
+            "video_title": "Test Local",
+            "short_title": "Старый заголовок",
+            "source_type": "local",
+            "video_duration": 3.5,
+            "clips": [{"start": 0.0, "end": 3.0, "title": "Сцена"}],
+            "aspect_ratio": "9:16",
+            "crop_mode": "blur",
+            "burn_subtitles": False,
+        },
+    )
+    assert r_rend.status_code == 200
+    orig_id = r_rend.json()["job_id"]
+    for _ in range(80):
+        j = client.get(f"/api/jobs/{orig_id}").json()
+        if j["status"] in ("done", "error"):
+            break
+        time.sleep(0.25)
+    assert j["status"] == "done", j.get("error")
+    assert j["can_rebuild"] is True
+    assert (main_mod.OUTPUT_DIR / f"{orig_id}.req.json").exists()
+
+    r_reb = client.post(
+        f"/api/jobs/{orig_id}/rebuild",
+        json={"short_title": "НОВЫЙ ХУК 2026!", "satisfying_bg": "rings"},
+    )
+    assert r_reb.status_code == 200
+    reb_id = r_reb.json()["job_id"]
+    for _ in range(100):
+        j2 = client.get(f"/api/jobs/{reb_id}").json()
+        if j2["status"] in ("done", "error"):
+            break
+        time.sleep(0.25)
+    assert j2["status"] == "done", j2.get("error")
+    assert j2["short_title"] == "НОВЫЙ ХУК 2026!"
+    assert j2["satisfying_mode"] == "rings"
+
+    # Prune keeping latest 1 removes the older job cleanly
+    r_pr = client.delete("/api/outputs/old?keep_latest=1")
+    assert r_pr.status_code == 200
+    assert r_pr.json()["pruned_jobs"] == 1
+    assert len(client.get("/api/history").json()) == 1
+
+    # Cancel endpoints return clean JSON
+    assert client.post(f"/api/jobs/{reb_id}/cancel").status_code == 200
+    assert client.post("/api/autopilot/auto_missing1/cancel").status_code == 200
+    assert client.post("/api/queue/q_missing1/cancel").status_code == 200
