@@ -9,6 +9,7 @@ from typing import Optional
 
 import httpx
 
+from .publish_text import build_publish_pack
 from .highlight_engine import (
     EMOTION_RX,
     HOOK_RX,
@@ -671,33 +672,32 @@ def _build_local_publishing_pack(
     video: VideoMeta,
     clips: list[ClipSegment],
     niche_preset: str = "general",
+    transcript: Optional[list[TranscriptCue]] = None,
 ) -> tuple[str, list[str], str]:
-    excerpt_hint = next((c.excerpt for c in clips if c.excerpt), "")
-    snippet = _truncate_at_word_boundary(excerpt_hint, 175)
-    desc = f"{short_title}\n\n{snippet}" if snippet else f"{short_title} — лучшие моменты из «{video.title}»."
+    pp = build_publish_pack(short_title, video, clips, niche_preset=niche_preset, transcript=transcript)
+    return pp.description, pp.hashtags, pp.pinned_comment
 
-    niche_tags = {
-        "podcast": ["#подкаст", "#интервью", "#инсайты"],
-        "humor": ["#юмор", "#смешное", "#приколы"],
-        "education": ["#обучение", "#лайфхаки", "#факты"],
-        "business": ["#бизнес", "#мотивация", "#деньги"],
-        "general": ["#хайлайты", "#интересное", "#видео"],
-        "custom": ["#хайлайты", "#контент"],
-    }
-    tags = ["#shorts", "#reels", "#tiktok"] + niche_tags.get(niche_preset, niche_tags["general"])
-    # Extract 1-2 meaningful keywords from video title
-    words = re.findall(r"[а-яА-ЯёЁa-zA-Z0-9]{4,}", video.title.lower())
-    stop = {"видео", "youtube", "shorts", "очень", "просто", "этого", "через", "почему", "about", "with", "that", "this"}
-    for w in words:
-        if w not in stop:
-            tag = f"#{w}"
-            if tag not in tags:
-                tags.append(tag)
-            if len(tags) >= 7:
-                break
 
-    pinned = "А что вы думаете об этом моменте? Напишите в комментариях 👇"
-    return desc.strip(), tags[:7], pinned
+def _finalize_publish_text(
+    packs: list[ShortPack],
+    video: VideoMeta,
+    transcript: list[TranscriptCue],
+    niche_preset: str,
+) -> None:
+    """Every pack gets title variants; AI packs keep their own text and only get missing parts filled."""
+    for pk in packs:
+        try:
+            pp = build_publish_pack(pk.short_title, video, pk.clips, niche_preset=niche_preset, transcript=transcript)
+        except Exception:
+            continue
+        if not pk.title_variants:
+            pk.title_variants = pp.title_variants
+        if not (pk.description or "").strip():
+            pk.description = pp.description
+        if not pk.hashtags:
+            pk.hashtags = pp.hashtags
+        if not (pk.pinned_comment or "").strip():
+            pk.pinned_comment = pp.pinned_comment
 
 
 def _viral_metrics_json_schema() -> dict:
@@ -1446,6 +1446,7 @@ def run_highlight_engine(
             max_len=lay["max_len"],
             target_len=lay["target_len"],
             min_gap=lay["min_gap"],
+            viewer_marks=[(float(m.time), float(m.weight)) for m in (video.viewer_marks or [])],
         )
     except Exception:
         return None
@@ -1516,7 +1517,9 @@ def analyze_locally(
             last = picked[-1]
             last.end = round(max(last.start + 3.0, last.end - overflow), 2)
         p_title = _build_hook_short_title(picked, transcript, video, pack_idx)
-        desc, tags, pin = _build_local_publishing_pack(p_title, video, picked, niche_preset=niche_preset)
+        desc, tags, pin = _build_local_publishing_pack(
+            p_title, video, picked, niche_preset=niche_preset, transcript=transcript
+        )
         vm = compute_local_viral_metrics(
             video=video,
             clips=picked,
@@ -1806,6 +1809,48 @@ def _make_title_from_text(text: str, idx: int) -> str:
 
 
 async def analyze_video(
+    video: VideoMeta,
+    transcript: list[TranscriptCue],
+    heatmap: list[HeatmapPoint],
+    chapters: list[ChapterInfo],
+    target_duration: int = 55,
+    mode: str = "auto",
+    shorts_count: int = 1,
+    niche_preset: str = "general",
+    custom_prompt: Optional[str] = None,
+    gemini_api_key: Optional[str] = None,
+    gemini_model: str = DEFAULT_GEMINI_MODEL,
+    local_llm_url: Optional[str] = None,
+    local_llm_model: Optional[str] = None,
+    pacing_mode: str = "story",
+    signals: Optional[MediaSignals] = None,
+) -> tuple[str, Optional[str], str, str, list[ClipSegment], list[ShortPack]]:
+    """
+    Returns: (analysis_mode_used, notice, short_title, overall_summary, clips, shorts_packs)
+    Every Short comes with ready-to-post text (title variants, description, hashtags, pinned comment).
+    """
+    result = await _analyze_video_impl(
+        video=video,
+        transcript=transcript,
+        heatmap=heatmap,
+        chapters=chapters,
+        target_duration=target_duration,
+        mode=mode,
+        shorts_count=shorts_count,
+        niche_preset=niche_preset,
+        custom_prompt=custom_prompt,
+        gemini_api_key=gemini_api_key,
+        gemini_model=gemini_model,
+        local_llm_url=local_llm_url,
+        local_llm_model=local_llm_model,
+        pacing_mode=pacing_mode,
+        signals=signals,
+    )
+    _finalize_publish_text(result[5], video, transcript, niche_preset)
+    return result
+
+
+async def _analyze_video_impl(
     video: VideoMeta,
     transcript: list[TranscriptCue],
     heatmap: list[HeatmapPoint],

@@ -194,6 +194,8 @@ class MediaSignals:
     motion: Optional[np.ndarray] = None  # 0..1 visual motion
     cuts: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
     step: float = STEP
+    # 0..1 per grid bin from the YAMNet audio-event model: laughter / applause / scream / boom
+    events: Optional[dict[str, np.ndarray]] = None
 
     @property
     def has_video(self) -> bool:
@@ -217,6 +219,7 @@ class MediaSignals:
             active=self.active,
             motion=self.motion if self.motion is not None else np.zeros(0, dtype=np.float32),
             cuts=self.cuts,
+            **{f"ev_{k}": np.asarray(v, dtype=np.float32) for k, v in (self.events or {}).items()},
         )
         tmp.replace(path)
 
@@ -227,6 +230,7 @@ class MediaSignals:
                 if int(d["version"][0]) != SIGNALS_VERSION:
                     return None
                 motion = d["motion"].astype(np.float32)
+                events = {k[3:]: d[k].astype(np.float32) for k in d.files if k.startswith("ev_")}
                 return cls(
                     duration=float(d["duration"][0]),
                     step=float(d["step"][0]),
@@ -236,6 +240,7 @@ class MediaSignals:
                     active=d["active"].astype(np.float32),
                     motion=motion if motion.size else None,
                     cuts=d["cuts"].astype(np.float32),
+                    events=events or None,
                 )
         except Exception:
             return None
@@ -524,13 +529,31 @@ def load_or_extract_signals(
     cache_path: Optional[Path],
     with_video: bool = True,
     cancel_event: Optional[threading.Event] = None,
+    with_events: bool = True,
 ) -> Optional[MediaSignals]:
+    sig: Optional[MediaSignals] = None
+    dirty = False
     if cache_path is not None and cache_path.exists():
         cached = MediaSignals.load(cache_path)
         if cached is not None and (cached.has_video or not with_video) and abs(cached.duration - duration) < 3.0:
-            return cached
-    sig = extract_media_signals(ffmpeg_exe, media_path, duration, with_video=with_video, cancel_event=cancel_event)
-    if sig is not None and cache_path is not None:
+            sig = cached
+    if sig is None:
+        sig = extract_media_signals(ffmpeg_exe, media_path, duration, with_video=with_video, cancel_event=cancel_event)
+        dirty = sig is not None
+    if sig is not None and with_events and sig.events is None:
+        try:
+            from .audio_events import detect_audio_events, is_enabled
+
+            if is_enabled():
+                ev = detect_audio_events(
+                    ffmpeg_exe, media_path, duration, n_bins=sig.n_bins, step=sig.step, cancel_event=cancel_event
+                )
+                if ev:
+                    sig.events = ev
+                    dirty = True
+        except Exception:
+            pass
+    if dirty and sig is not None and cache_path is not None:
         try:
             sig.save(cache_path)
         except Exception:
@@ -662,6 +685,55 @@ class CurveBundle:
     motion: Optional[np.ndarray]
     text: Optional[np.ndarray]
     active: Optional[np.ndarray]
+    viewers: Optional[np.ndarray] = None  # timestamps viewers left in comments
+    viewer_conf: float = 0.0
+    react: Optional[np.ndarray] = None  # laughter / applause / scream / boom (neural)
+    events: Optional[dict[str, np.ndarray]] = None
+
+
+def _viewer_curve(marks: list[tuple[float, float]], n: int) -> tuple[Optional[np.ndarray], float]:
+    """Comment timestamps -> 0..1 curve. A mark covers ~3 s before it to ~18 s after (the moment it names)."""
+    if not marks:
+        return None, 0.0
+    arr = np.zeros(n, dtype=np.float32)
+    total = 0.0
+    for t, w in marks:
+        if w <= 0 or t < 0:
+            continue
+        total += float(w)
+        a = max(0, int((t - 3.0) / STEP))
+        b = min(n, int((t + 18.0) / STEP) + 1)
+        for i in range(a, b):
+            dt = i * STEP - t
+            k = (dt + 3.0) / 3.0 if dt < 0 else (1.0 if dt <= 8.0 else max(0.0, 1.0 - (dt - 8.0) / 10.0))
+            arr[i] += float(w) * k
+    peak = float(arr.max()) if len(arr) else 0.0
+    if total <= 0 or peak <= 0:
+        return None, 0.0
+    return (arr / peak).astype(np.float32), float(min(1.0, total / 5.0))
+
+
+EVENT_WEIGHTS = (("laughter", 1.0), ("applause", 0.9), ("scream", 0.75), ("boom", 0.6))
+
+
+def _event_rarity(arr: np.ndarray) -> float:
+    """Constant game SFX / canned laughter are background, not a reaction: damp events present everywhere."""
+    frac = float((arr > 0.5).mean()) if len(arr) else 0.0
+    return 1.0 if frac <= 0.02 else max(0.3, 0.02 / frac)
+
+
+def _react_curve(events: Optional[dict[str, np.ndarray]], n: int) -> Optional[np.ndarray]:
+    if not events:
+        return None
+    parts = []
+    for k, w in EVENT_WEIGHTS:
+        arr = events.get(k)
+        if arr is None or not len(arr):
+            continue
+        parts.append(w * _event_rarity(arr) * arr)
+    if not parts:
+        return None
+    return np.clip(np.maximum.reduce(parts), 0.0, 1.0).astype(np.float32)
 
 
 def _heatmap_bins(heatmap: list[HeatmapPoint], n: int) -> Optional[np.ndarray]:
@@ -693,6 +765,7 @@ def build_interest_curve(
     units: list[Unit],
     heatmap: list[HeatmapPoint],
     signals: Optional[MediaSignals],
+    viewer_marks: Optional[list[tuple[float, float]]] = None,
 ) -> CurveBundle:
     n = max(2, int(math.ceil(duration / STEP)))
     heat = _heatmap_bins(heatmap, n)
@@ -712,6 +785,14 @@ def build_interest_curve(
             cut_density = np.clip(_smooth(cut_density, int(8 / STEP)) * (8 / STEP) / 3.0, 0.0, 1.0)
             motion = 0.7 * m + 0.3 * cut_density
 
+    events = react = None
+    if signals is not None and signals.events:
+        events = {k: _fit_len(np.asarray(v, dtype=np.float32), n) for k, v in signals.events.items()}
+        react = _react_curve(events, n)
+        if react is not None and audio is not None:
+            audio = np.clip(0.75 * audio + 0.45 * _smooth(react, 3), 0.0, 1.0)
+    viewers, viewer_conf = _viewer_curve(viewer_marks or [], n)
+
     text = None
     if units and any(u.text for u in units):
         text = np.zeros(n, dtype=np.float32)
@@ -730,13 +811,18 @@ def build_interest_curve(
         parts.append((0.20, text))
     if motion is not None:
         parts.append((0.10, motion))
+    if viewers is not None and viewer_conf > 0:
+        parts.append((0.35 * viewer_conf, viewers))
     if parts:
         total_w = sum(w for w, _ in parts)
         curve = sum(w * arr for w, arr in parts) / total_w
         curve = _pnorm(_smooth(curve.astype(np.float32), 3), 3, 99)
     else:
         curve = np.full(n, 0.5, dtype=np.float32)
-    return CurveBundle(curve=curve, heat=heat, audio=audio, excitement=exc, motion=motion, text=text, active=active)
+    return CurveBundle(
+        curve=curve, heat=heat, audio=audio, excitement=exc, motion=motion, text=text, active=active,
+        viewers=viewers, viewer_conf=viewer_conf, react=react, events=events,
+    )
 
 
 # =====================================================================================
@@ -826,10 +912,21 @@ def _pick_title(units: list[Unit], start: float, end: float, peak_t: float) -> s
 
 def _reasons(m: dict, has_heat: bool, has_text: bool, has_motion: bool) -> str:
     r: list[tuple[float, str]] = []
+    if m.get("viewers", 0.0) >= 0.5:
+        r.append((m["viewers"] + 0.45, "💬 Зрители отметили этот момент в комментариях"))
     if has_heat and m["heat"] >= 0.55:
         r.append((m["heat"] + 0.3, f"📈 Пик пересмотров YouTube ({int(m['heat'] * 100)}%)"))
+    if m.get("laugh", 0.0) >= 0.5:
+        r.append((m["laugh"] + 0.25, "😂 Смех в кадре"))
+    if m.get("applause", 0.0) >= 0.5:
+        r.append((m["applause"] + 0.2, "👏 Аплодисменты / овации"))
+    if m.get("scream", 0.0) >= 0.55:
+        r.append((m["scream"] + 0.05, "😱 Крик / бурная реакция"))
+    if m.get("boom", 0.0) >= 0.6:
+        r.append((m["boom"] * 0.8, "💥 Взрывы / выстрелы"))
     if m["exc_peak"] >= 0.6:
-        r.append((m["exc_peak"], "🔊 Всплеск эмоций/громкости (реакция, смех, крик)"))
+        label = "🔊 Всплеск громкости и эмоций" if m.get("has_events") else "🔊 Всплеск эмоций/громкости (реакция, смех, крик)"
+        r.append((m["exc_peak"], label))
     if has_text and m["hook_text"] >= 0.45:
         r.append((m["hook_text"] + 0.1, "❓ Цепляющий вопрос в первые секунды" if m["q_start"] else "🪝 Сильный хук в первые секунды"))
     if has_motion and m["motion"] >= 0.6:
@@ -882,6 +979,11 @@ def generate_candidates(
     p_active = _prefix(bundle.active)
     curve_s = _smooth(curve, 5)
     exc = bundle.excitement
+    react = bundle.react
+    view = bundle.viewers
+    vconf = bundle.viewer_conf
+    events = bundle.events or {}
+    boom_rare = "boom" in events and _event_rarity(events["boom"]) >= 1.0
 
     skip = _intro_skip(duration)
     outro_start = duration * 0.95 if duration > 140 else duration + 1
@@ -913,6 +1015,16 @@ def generate_candidates(
                 e = pad_end
                 dur = e - s_eff
             e = min(duration, e + min(0.35, max(0.0, uj.gap_after - 0.05)))
+            if react is not None:
+                # Keep the laugh / applause that follows the punchline instead of cutting it off
+                nxt_start = units[j + 1].start if j + 1 < len(units) else duration
+                limit_t = min(nxt_start - 0.1, s_eff + max_len, duration)
+                k0, k1 = int(e / STEP), int(limit_t / STEP)
+                if k1 > k0 and float(react[k0 : min(k1, k0 + 4)].max(initial=0.0)) >= 0.45:
+                    k = k0
+                    while k < k1 and react[k] >= 0.3:
+                        k += 1
+                    e = max(e, min(limit_t, k * STEP + 0.3))
             dur = e - s_eff
             if dur < min_len - 0.01 or dur > max_len + 0.01:
                 continue
@@ -971,6 +1083,12 @@ def generate_candidates(
             else:
                 payoff_text = 0.0
                 payoff = payoff_sig
+            react_peak = float(react[a:b].max(initial=0.0)) if react is not None and b > a else 0.0
+            if react is not None and b > end_a:
+                react_end = float(react[end_a : min(n, b + int(2.0 / STEP))].max(initial=0.0))
+                payoff = min(1.0, payoff + 0.35 * react_end)  # the joke / moment visibly landed
+            v_raw = float(view[a:b].max(initial=0.0)) if view is not None and b > a else 0.0
+            v_peak = v_raw * vconf
 
             # ---- Density / pacing
             words = int(words_pref[j + 1] - words_pref[i])
@@ -1018,6 +1136,8 @@ def generate_candidates(
                 + (0.04 if climax_pos_ok and climax >= 0.7 else 0.0)
                 + arc
                 + chapter_bonus
+                + 0.06 * react_peak
+                + 0.10 * v_peak
                 - penalty
             )
             metrics = {
@@ -1031,6 +1151,12 @@ def generate_candidates(
                 "climax": climax,
                 "climax_pos_ok": climax_pos_ok,
                 "arc": arc > 0,
+                "viewers": v_raw if vconf >= 0.2 else 0.0,
+                "has_events": bool(events),
+                "laugh": float(events["laughter"][a:b].max(initial=0.0)) if "laughter" in events and b > a else 0.0,
+                "applause": float(events["applause"][a:b].max(initial=0.0)) if "applause" in events and b > a else 0.0,
+                "scream": float(events["scream"][a:b].max(initial=0.0)) if "scream" in events and b > a else 0.0,
+                "boom": float(events["boom"][a:b].max(initial=0.0)) if boom_rare and b > a else 0.0,
             }
             cands.append(
                 Moment(
@@ -1089,6 +1215,7 @@ def find_viral_moments(
     max_len: float,
     target_len: float,
     min_gap: float = 4.0,
+    viewer_marks: Optional[list[tuple[float, float]]] = None,
 ) -> HighlightResult:
     units = build_units(transcript) if transcript else []
     if not units and signals is not None:
@@ -1096,12 +1223,16 @@ def find_viral_moments(
     if not units and heatmap:
         units = _grid_units(duration, 3.0)
 
-    bundle = build_interest_curve(duration, units, heatmap, signals)
+    bundle = build_interest_curve(duration, units, heatmap, signals, viewer_marks)
     used: list[str] = []
+    if bundle.viewers is not None:
+        used.append("таймкоды зрителей из комментариев")
     if bundle.heat is not None:
         used.append("пики пересмотров YouTube")
     if bundle.audio is not None:
         used.append("аудио-эмоции")
+    if bundle.react is not None:
+        used.append("смех и реакции (нейросеть)")
     if bundle.motion is not None:
         used.append("динамика кадра")
     if bundle.text is not None:

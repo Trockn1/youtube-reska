@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import os
 import re
 import shutil
@@ -26,6 +27,7 @@ from .models import (
     RenderClipInput,
     TranscriptCue,
     VideoMeta,
+    ViewerMark,
     WordTiming,
 )
 
@@ -502,6 +504,98 @@ def fetch_video_bundle(
         captions_auto=bool(transcript) and bool((sub_fmt or {}).get("_auto")),
     )
     return meta, transcript, heatmap, chapters
+
+
+# ===== Viewer timestamps from YouTube comments ("3:45 😂 он не ожидал") =====
+COMMENT_TS_RX = re.compile(r"(?<![\d:.,])(?:(\d{1,2}):)?([0-5]?\d):([0-5]\d)(?![\d:])")
+CLOCK_BEFORE_RX = re.compile(r"(?:\b(?:в|во|к|до|с|со|около|at|by)|утр\w*|вечер\w*)\s*$")
+CLOCK_AFTER_RX = re.compile(r"\s*(?:утра|вечера|дня|ночи|мск|по\s|am\b|pm\b|ч\b)")
+COMMENT_REACTION_RX = re.compile(
+    r"😂|🤣|😭|💀|🔥|😱|😳|🤯|❤|👏|ахах|хаха|азаз|ржу|ржал|ору|орал|угар|жиз|шок|легенд|"
+    r"мурашк|топ\b|лучш|момент|lol|lmao|haha|insane|crazy|best part|goat",
+    re.IGNORECASE,
+)
+
+
+def parse_comment_timestamps(comments: list[dict[str, Any]], duration: float) -> list[ViewerMark]:
+    """
+    Turn raw yt-dlp comments into weighted viewer marks.
+    A single "12:10 😂" with many likes is a strong signal; a table of contents with 15 timestamps
+    (navigation, not a reaction) is spread thin over its entries.
+    """
+    marks: list[ViewerMark] = []
+    if duration <= 0:
+        return marks
+    for c in comments or []:
+        if not isinstance(c, dict):
+            continue
+        text = str(c.get("text") or "")
+        if not text or ":" not in text:
+            continue
+        times: list[float] = []
+        for m in COMMENT_TS_RX.finditer(text):
+            before = text[max(0, m.start() - 8) : m.start()].lower()
+            after = text[m.end() : m.end() + 8].lower()
+            if CLOCK_BEFORE_RX.search(before) and (m.group(3) in ("00", "30") or CLOCK_AFTER_RX.match(after)):
+                continue  # "в 8:00 утра" is a clock time, not a moment of the video
+            h = int(m.group(1) or 0)
+            t = h * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+            if 0 < t < duration - 1 and all(abs(t - x) > 2 for x in times):
+                times.append(float(t))
+        if not times:
+            continue
+        try:
+            likes = max(0, int(c.get("like_count") or 0))
+        except (TypeError, ValueError):
+            likes = 0
+        weight = 1.0 + min(4.0, 0.8 * math.log1p(likes))
+        if COMMENT_REACTION_RX.search(text):
+            weight *= 1.3
+        if len(times) >= 4:
+            weight *= 0.6 / len(times)  # chapter-like list
+        elif len(times) > 1:
+            weight /= len(times)
+        snippet = re.sub(r"\s+", " ", text).strip()[:140]
+        for t in times:
+            marks.append(ViewerMark(time=round(t, 1), weight=round(weight, 3), likes=likes, text=snippet))
+    marks.sort(key=lambda m: m.time)
+    return marks
+
+
+def fetch_viewer_marks(
+    url: str,
+    duration: float,
+    cookies_browser: Optional[str] = None,
+    proxy_url: Optional[str] = None,
+    cookies_file: Optional[Path] = None,
+    max_comments: int = 300,
+) -> list[ViewerMark]:
+    """Top comments of a YouTube video -> timestamps viewers pointed at. Network-only, no download."""
+    clean_url = validate_youtube_url(url)
+    ydl_opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "getcomments": True,
+        "ignore_no_formats_error": True,
+        "socket_timeout": 15,
+        "extractor_retries": 1,
+        "extractor_args": {
+            "youtube": {
+                "comment_sort": ["top"],
+                # max-comments, max-parents, max-replies, max-replies-per-thread, max-depth
+                "max_comments": [str(max_comments), str(max_comments), "0", "0", "1"],
+            }
+        },
+    }
+    _apply_ytdlp_auth_opts(ydl_opts, cookies_browser=cookies_browser, proxy_url=proxy_url, cookies_file=cookies_file)
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        # process=False skips format selection; comments are fetched by the post-extractor hook
+        info = ydl.extract_info(clean_url, download=False, process=False) or {}
+        yt_dlp.YoutubeDL.post_extract(info)
+    comments = info.get("comments") or []
+    return parse_comment_timestamps(comments, duration)
 
 
 def _probe_media_duration(ffmpeg_exe: str, path: Path) -> Optional[float]:

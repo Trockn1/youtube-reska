@@ -3535,6 +3535,7 @@
         description: pack.description || "",
         hashtags: pack.hashtags || [],
         pinned_comment: pack.pinned_comment || "",
+        title_variants: pack.title_variants || [],
         viral_metrics: pack.viral_metrics || null,
         clips: (pack.clips || [])
           .filter((c) => c.enabled !== false && c.end > c.start + 0.3)
@@ -4504,16 +4505,34 @@
   });
 
   // ===== Autopilot 1-Click Factory & 9:16 Showcase Gallery =====
+  function buildPublishText(item) {
+    const tags = Array.isArray(item.hashtags) ? item.hashtags.filter(Boolean) : [];
+    const title = (item.short_title || "").trim();
+    const variants = (item.title_variants || []).filter((t) => t && t.trim() && t.trim() !== title);
+    const blocks = [];
+    if (title || item.description || tags.length) {
+      blocks.push(
+        [
+          "🎬 YouTube Shorts",
+          title ? `Название: ${title}` : "",
+          item.description ? `\n${item.description}` : "",
+          tags.length ? `\n${tags.join(" ")}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n")
+      );
+    }
+    // TikTok / Reels: one caption line, without the YouTube-only #shorts tag
+    const socialTags = tags.filter((t) => t.toLowerCase() !== "#shorts");
+    const caption = [title, socialTags.join(" ")].filter(Boolean).join(" ");
+    if (caption) blocks.push(`📱 TikTok / Reels\n${caption}`);
+    if (item.pinned_comment) blocks.push(`📌 Закреплённый комментарий\n${item.pinned_comment}`);
+    if (variants.length) blocks.push(`💡 Другие варианты заголовка\n${variants.map((t) => "• " + t).join("\n")}`);
+    return blocks.join("\n\n");
+  }
+
   async function copyPublishBundle(item, btnEl) {
-    const tagsStr = Array.isArray(item.hashtags) ? item.hashtags.join(" ") : "";
-    const text = [
-      item.short_title ? `Заголовок:\n${item.short_title}` : "",
-      item.description ? `\nОписание:\n${item.description}` : "",
-      tagsStr ? `\nХэштеги:\n${tagsStr}` : "",
-      item.pinned_comment ? `\nЗакреплённый комментарий:\n${item.pinned_comment}` : "",
-    ]
-      .filter(Boolean)
-      .join("\n");
+    const text = buildPublishText(item);
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);

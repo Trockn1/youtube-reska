@@ -66,6 +66,7 @@ from .models import (
     TranscribeRequest,
     UniqualizationOptions,
     VideoMeta,
+    ViewerMark,
     ViralMetrics,
 )
 from .reframe_service import detect_scene_framing_profile, is_face_tracking_available
@@ -76,6 +77,7 @@ from .renderer import (
     render_short_video,
 )
 from .satisfying_bg import ALL_SATISFYING_MODE_IDS, SATISFYING_MODES
+from . import audio_events
 from .highlight_engine import MediaSignals, load_or_extract_signals
 from .whisper_service import (
     is_whisper_available,
@@ -89,6 +91,7 @@ from .youtube_service import (
     download_audio_cached,
     download_clips_media,
     fetch_video_bundle,
+    fetch_viewer_marks,
     get_cache_stats,
     get_ffmpeg_exe,
     get_ffmpeg_info,
@@ -489,6 +492,48 @@ def _should_full_whisper(video: VideoMeta, transcript: list) -> bool:
     return gpu and bool(getattr(video, "captions_auto", False))
 
 
+VIEWER_MARKS_TTL_SEC = 3 * 24 * 3600.0
+VIEWER_MARKS_WAIT_SEC = 25.0
+
+
+def _viewer_marks_cache_path(video_id: str) -> Path:
+    return CACHE_DIR / f"{_safe_id(video_id)}_comments.json"
+
+
+def _load_or_fetch_viewer_marks(
+    video: VideoMeta,
+    cookies_browser: Optional[str] = None,
+    proxy_url: Optional[str] = None,
+) -> list[ViewerMark]:
+    """Timestamps viewers left in the top comments (cached for 3 days). Never raises."""
+    if video.source_type != "youtube" or os.environ.get("CLIPPULSE_COMMENTS", "1").strip() == "0":
+        return []
+    path = _viewer_marks_cache_path(video.video_id)
+    try:
+        if path.exists() and time.time() - path.stat().st_mtime < VIEWER_MARKS_TTL_SEC:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return [ViewerMark(**m) for m in data.get("marks") or []]
+    except Exception:
+        pass
+    try:
+        marks = fetch_viewer_marks(
+            video.url,
+            video.duration,
+            cookies_browser=cookies_browser,
+            proxy_url=proxy_url,
+            cookies_file=COOKIES_FILE if COOKIES_FILE.exists() else None,
+        )
+    except Exception:
+        return []
+    try:
+        path.write_text(
+            json.dumps({"marks": [m.model_dump() for m in marks]}, ensure_ascii=False), encoding="utf-8"
+        )
+    except Exception:
+        pass
+    return marks
+
+
 def _resolve_analysis_media(
     video: VideoMeta,
     local_media_path: Optional[Path],
@@ -542,6 +587,18 @@ def _prepare_deep_analysis(
     Never raises (except cancellation): analysis degrades gracefully to whatever signals are available.
     """
     cancel_event = CANCEL_REGISTRY.get_event(cancel_key) if cancel_key else None
+
+    # Comments are fetched in parallel with the audio download / signal extraction
+    marks_box: dict[str, list[ViewerMark]] = {}
+    marks_thread: Optional[threading.Thread] = None
+    if video.source_type == "youtube" and not video.viewer_marks:
+        def _marks_worker() -> None:
+            marks_box["marks"] = _load_or_fetch_viewer_marks(video, cookies_browser, proxy_url)
+
+        marks_thread = threading.Thread(target=_marks_worker, daemon=True)
+        marks_thread.start()
+    marks_started = time.time()
+
     try:
         media, has_video = _resolve_analysis_media(
             video, local_media_path, cookies_browser, proxy_url, cancel_key, progress
@@ -557,7 +614,7 @@ def _prepare_deep_analysis(
     signals: Optional[MediaSignals] = None
     if media is not None:
         if progress:
-            progress(15, "Анализ аудио-эмоций и динамики кадра...")
+            progress(15, "Анализ аудио-эмоций, смеха и динамики кадра...")
         try:
             signals = load_or_extract_signals(
                 get_ffmpeg_exe(),
@@ -601,10 +658,21 @@ def _prepare_deep_analysis(
             video.captions_auto = False
             video.has_word_timings = any(bool(c.words) for c in cues)
 
+    if marks_thread is not None:
+        marks_thread.join(timeout=max(0.5, VIEWER_MARKS_WAIT_SEC - (time.time() - marks_started)))
+        if marks_box.get("marks"):
+            video.viewer_marks = marks_box["marks"]
+
+    used: list[str] = []
     if signals is not None:
-        used = ["аудио-эмоции"]
+        used.append("аудио-эмоции")
+        if signals.events:
+            used.append("смех и реакции (нейросеть)")
         if signals.has_video:
             used.append("динамика кадра")
+    if video.viewer_marks:
+        used.append(f"таймкоды зрителей ({len(video.viewer_marks)})")
+    if used:
         video.signals_used = used
     return transcript, signals
 
@@ -637,6 +705,7 @@ def health() -> dict:
         "has_env_gemini_key": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
         "whisper_available": is_whisper_available(),
         "whisper": whisper_info(),
+        "audio_events": audio_events.status(),
         "face_tracking_available": is_face_tracking_available(),
         "ffmpeg_source": ffmpeg_source,
         "detected_encoder": encoder_name,
@@ -1465,6 +1534,7 @@ def _enqueue_render_job(
         description=req.description,
         hashtags=req.hashtags,
         pinned_comment=req.pinned_comment,
+        title_variants=list(req.title_variants or []),
         viral_metrics=viral_metrics,
         created_at=datetime.now(timezone.utc).isoformat(),
     )
@@ -1531,6 +1601,7 @@ def api_render_batch(req: BatchRenderRequest) -> BatchRenderResponse:
             description=item.description,
             hashtags=item.hashtags,
             pinned_comment=item.pinned_comment,
+            title_variants=list(item.title_variants or []),
             viral_metrics=item.viral_metrics,
             uniqualization=req.uniqualization,
             transcript=req.transcript,
@@ -1596,6 +1667,8 @@ def api_export_zip(req: ExportZipRequest) -> Response:
                     f"Вовлечённость: {vm.get('engagement_score', 0)}/100 | Удержание: {vm.get('retention_score', 0)}/100 | "
                     f"Эмоции: {vm.get('emotion_score', 0)}/100 | Финал: {vm.get('payoff_score', 0)}/100"
                 )
+            if meta.get("title_variants"):
+                desc_lines.append("\nВарианты заголовка:\n" + "\n".join(f"• {t}" for t in meta["title_variants"]))
             if meta.get("description"):
                 desc_lines.append(f"\nОписание:\n{meta['description']}")
             if meta.get("hashtags"):
@@ -2021,6 +2094,7 @@ def _run_batch_queue(queue_id: str, req: BatchQueueRequest) -> None:
                         description=pk.description,
                         hashtags=pk.hashtags,
                         pinned_comment=pk.pinned_comment,
+                        title_variants=list(pk.title_variants or []),
                         viral_metrics=pk.viral_metrics,
                         uniqualization=req.uniqualization,
                         transcript=transcript,
@@ -2555,6 +2629,7 @@ def _run_autopilot_pipeline(
                 description=pk.description,
                 hashtags=pk.hashtags,
                 pinned_comment=pk.pinned_comment,
+                title_variants=list(pk.title_variants or []),
                 viral_metrics=vm,
                 uniqualization=pkg["uniqualization"],
                 transcript=transcript,
@@ -2581,6 +2656,7 @@ def _run_autopilot_pipeline(
                     description=pk.description,
                     hashtags=pk.hashtags,
                     pinned_comment=pk.pinned_comment,
+                    title_variants=list(pk.title_variants or []),
                     viral_metrics=vm,
                 )
             )

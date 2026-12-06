@@ -121,6 +121,7 @@ class ShortPack(BaseModel):
     description: str = ""
     hashtags: list[str] = Field(default_factory=list)
     pinned_comment: str = ""
+    title_variants: list[str] = Field(default_factory=list)
     viral_metrics: Optional[ViralMetrics] = None
 
 
@@ -161,6 +162,14 @@ class AnalyzeRequest(BaseModel):
     proxy_url: Optional[str] = None
 
 
+class ViewerMark(BaseModel):
+    """A moment viewers pointed at in YouTube comments ("3:45 😂")."""
+    time: float
+    weight: float = 1.0
+    likes: int = 0
+    text: str = ""
+
+
 class VideoMeta(BaseModel):
     video_id: str
     url: str
@@ -178,6 +187,7 @@ class VideoMeta(BaseModel):
     has_heatmap: bool = False
     captions_auto: bool = False  # YouTube auto-generated captions (no punctuation, lower accuracy)
     signals_used: list[str] = Field(default_factory=list)  # e.g. audio emotion, visual dynamics
+    viewer_marks: list[ViewerMark] = Field(default_factory=list)  # timestamps from YouTube comments
 
 
 class AnalyzeResponse(BaseModel):
@@ -312,6 +322,7 @@ class RenderRequest(BaseModel):
     description: str = ""
     hashtags: list[str] = Field(default_factory=list)
     pinned_comment: str = ""
+    title_variants: list[str] = Field(default_factory=list)
     viral_metrics: Optional[ViralMetrics] = None
     uniqualization: UniqualizationOptions = Field(default_factory=UniqualizationOptions)
     transcript: list[TranscriptCue] = Field(default_factory=list)
@@ -324,6 +335,7 @@ class BatchRenderItem(BaseModel):
     description: str = ""
     hashtags: list[str] = Field(default_factory=list)
     pinned_comment: str = ""
+    title_variants: list[str] = Field(default_factory=list)
     viral_metrics: Optional[ViralMetrics] = None
 
 
@@ -391,6 +403,7 @@ class RenderJob(BaseModel):
     description: str = ""
     hashtags: list[str] = Field(default_factory=list)
     pinned_comment: str = ""
+    title_variants: list[str] = Field(default_factory=list)
     viral_metrics: Optional[ViralMetrics] = None
     can_rebuild: bool = False
     created_at: str = ""
@@ -583,6 +596,7 @@ class AutopilotItem(BaseModel):
     description: str = ""
     hashtags: list[str] = Field(default_factory=list)
     pinned_comment: str = ""
+    title_variants: list[str] = Field(default_factory=list)
     viral_metrics: Optional[ViralMetrics] = None
     can_rebuild: bool = True
     error: Optional[str] = None
