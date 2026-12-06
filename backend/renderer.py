@@ -159,9 +159,17 @@ def generate_srt_text(
             ov_e = min(cue.end, c_end)
             if ov_e - ov_s < 0.1:
                 continue
+            txt = cue.text.strip()
+            if cue.words:
+                # Keep only the words spoken inside the clip (no tail of the previous sentence)
+                inside = [w for w in cue.words if w.end > c_start + 0.05 and w.start < c_end - 0.05]
+                if not inside:
+                    continue
+                txt = " ".join(w.word.strip() for w in inside if w.word.strip())
+                ov_s = max(c_start, inside[0].start)
+                ov_e = min(c_end, max(inside[-1].end, ov_s + 0.1))
             ns = (offset + (ov_s - c_start)) / speed
             ne = (offset + (ov_e - c_start)) / speed
-            txt = cue.text.strip()
             if txt:
                 rows.append((ns, max(ne, ns + 0.15), txt))
         offset += c_dur

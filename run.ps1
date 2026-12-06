@@ -29,6 +29,16 @@ if (-not (Test-Path $venvPython)) {
     & $venvPython -m pip install -r requirements.txt
 }
 
+# NVIDIA GPU detected but CUDA libraries for Whisper missing -> install once (fast speech recognition)
+$cublasDir = Join-Path $PSScriptRoot ".venv\Lib\site-packages\nvidia\cublas"
+if ((Get-Command nvidia-smi -ErrorAction SilentlyContinue) -and -not (Test-Path $cublasDir)) {
+    Write-Host "[ClipPulse] Найдена видеокарта NVIDIA — устанавливаем CUDA-библиотеки для быстрого Whisper (~1.3 ГБ, один раз)..." -ForegroundColor Cyan
+    & $venvPython -m pip install -r requirements-gpu.txt
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[ClipPulse] Не удалось установить CUDA-библиотеки — Whisper будет работать на процессоре." -ForegroundColor Yellow
+    }
+}
+
 # Stop any previous ClipPulse uvicorn process occupying the target port
 $existing = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
 if ($existing) {

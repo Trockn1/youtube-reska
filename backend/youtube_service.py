@@ -235,7 +235,9 @@ def _pick_subtitle_track(info: dict[str, Any]) -> tuple[Optional[str], Optional[
             for ext in ("json3", "vtt"):
                 for fmt in formats:
                     if fmt.get("ext") == ext and fmt.get("url"):
-                        return lang, fmt
+                        picked = dict(fmt)
+                        picked["_auto"] = source_key == "automatic_captions"
+                        return lang, picked
     return None, None
 
 
@@ -497,6 +499,7 @@ def fetch_video_bundle(
         transcript_source="youtube" if transcript else None,
         has_word_timings=any(bool(c.words) for c in transcript),
         has_heatmap=len(heatmap) > 0,
+        captions_auto=bool(transcript) and bool((sub_fmt or {}).get("_auto")),
     )
     return meta, transcript, heatmap, chapters
 

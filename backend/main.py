@@ -76,8 +76,14 @@ from .renderer import (
     render_short_video,
 )
 from .satisfying_bg import ALL_SATISFYING_MODE_IDS, SATISFYING_MODES
-from .silence_service import detect_audio_energy_peaks
-from .whisper_service import is_whisper_available, transcribe_clip_segments, transcribe_media
+from .highlight_engine import MediaSignals, load_or_extract_signals
+from .whisper_service import (
+    is_whisper_available,
+    transcribe_clip_segments,
+    transcribe_media,
+    whisper_device,
+    whisper_info,
+)
 from .youtube_service import (
     clear_cache,
     download_audio_cached,
@@ -436,6 +442,183 @@ def _load_saved_history() -> list[RenderJob]:
     return items
 
 
+# ===== Deep analysis inputs: audio/visual signals + full Whisper transcript =====
+WHISPER_FULL_MAX_SEC_GPU = 3 * 3600.0
+WHISPER_FULL_MAX_SEC_CPU = 600.0
+SIGNALS_MAX_SEC = 4 * 3600.0
+
+
+def _whisper_cache_path(video_id: str) -> Path:
+    return CACHE_DIR / f"{_safe_id(video_id)}_whisper.json"
+
+
+def _load_cached_whisper(video_id: str) -> Optional[tuple[str, list]]:
+    path = _whisper_cache_path(video_id)
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        from .models import TranscriptCue
+
+        cues = [TranscriptCue(**c) for c in data.get("cues") or []]
+        return str(data.get("language") or "auto"), cues
+    except Exception:
+        return None
+
+
+def _save_cached_whisper(video_id: str, lang: str, cues: list) -> None:
+    try:
+        _whisper_cache_path(video_id).write_text(
+            json.dumps({"language": lang, "cues": [c.model_dump() for c in cues]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def _should_full_whisper(video: VideoMeta, transcript: list) -> bool:
+    """Full transcription when there are no captions, or only auto-captions and a fast GPU is present."""
+    if not is_whisper_available():
+        return False
+    gpu = whisper_device() == "cuda"
+    limit = WHISPER_FULL_MAX_SEC_GPU if gpu else WHISPER_FULL_MAX_SEC_CPU
+    if video.duration > limit:
+        return False
+    if not transcript:
+        return True
+    return gpu and bool(getattr(video, "captions_auto", False))
+
+
+def _resolve_analysis_media(
+    video: VideoMeta,
+    local_media_path: Optional[Path],
+    cookies_browser: Optional[str],
+    proxy_url: Optional[str],
+    cancel_key: Optional[str],
+    progress: Optional[callable],
+) -> tuple[Optional[Path], bool]:
+    """Media file used for analysis and whether it contains a video stream."""
+    if local_media_path is not None and local_media_path.exists():
+        return local_media_path, True
+    if video.source_type == "local":
+        media = _find_uploaded_media(video.video_id)
+        return (media, True) if media else (None, False)
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "_", video.video_id)
+    full = CACHE_DIR / f"{safe}.mp4"
+    if full.exists() and full.stat().st_size > 100_000:
+        return full, True
+    if video.duration > SIGNALS_MAX_SEC:
+        return None, False
+    if progress:
+        progress(12, "Скачивание аудиодорожки для анализа эмоций и речи...")
+    audio = download_audio_cached(
+        url=video.url,
+        video_id=video.video_id,
+        cache_dir=CACHE_DIR,
+        cookies_browser=cookies_browser,
+        proxy_url=proxy_url,
+        cookies_file=COOKIES_FILE if COOKIES_FILE.exists() else None,
+        cancel_key=cancel_key,
+    )
+    has_video = audio.suffix.lower() == ".mp4" and not audio.stem.endswith("_audio")
+    return audio, has_video
+
+
+def _prepare_deep_analysis(
+    video: VideoMeta,
+    transcript: list,
+    local_media_path: Optional[Path] = None,
+    cookies_browser: Optional[str] = None,
+    proxy_url: Optional[str] = None,
+    cancel_key: Optional[str] = None,
+    progress: Optional[callable] = None,
+    allow_whisper: bool = True,
+) -> tuple[list, Optional[MediaSignals]]:
+    """
+    Gather everything the viral-moment engine needs:
+      1) the media (local file, cached full video, or a light audio-only download for YouTube)
+      2) audio emotion + visual dynamics signals (cached per video)
+      3) a full Whisper transcript when captions are missing / auto-generated (GPU: any length)
+    Never raises (except cancellation): analysis degrades gracefully to whatever signals are available.
+    """
+    cancel_event = CANCEL_REGISTRY.get_event(cancel_key) if cancel_key else None
+    try:
+        media, has_video = _resolve_analysis_media(
+            video, local_media_path, cookies_browser, proxy_url, cancel_key, progress
+        )
+    except JobCancelledError:
+        raise
+    except Exception:
+        media, has_video = None, False
+
+    if cancel_key and CANCEL_REGISTRY.is_cancelled(cancel_key):
+        raise JobCancelledError("Отменено пользователем.")
+
+    signals: Optional[MediaSignals] = None
+    if media is not None:
+        if progress:
+            progress(15, "Анализ аудио-эмоций и динамики кадра...")
+        try:
+            signals = load_or_extract_signals(
+                get_ffmpeg_exe(),
+                media,
+                video.duration,
+                cache_path=CACHE_DIR / f"{_safe_id(video.video_id)}_signals.npz",
+                with_video=has_video,
+                cancel_event=cancel_event,
+            )
+        except Exception:
+            signals = None
+
+    if cancel_key and CANCEL_REGISTRY.is_cancelled(cancel_key):
+        raise JobCancelledError("Отменено пользователем.")
+
+    if allow_whisper and media is not None and _should_full_whisper(video, transcript):
+        cached = _load_cached_whisper(video.video_id)
+        if cached and cached[1]:
+            lang, cues = cached
+        else:
+            lang, cues = "auto", []
+            try:
+                device = whisper_device().upper()
+
+                def _w_cb(pct: int, msg: str) -> None:
+                    if progress:
+                        progress(17 + int(max(0, min(100, pct)) / 100 * 7), f"Whisper ({device}): {msg}")
+
+                lang, cues = transcribe_media(media, model_size="auto", progress_cb=_w_cb, cancel_event=cancel_event)
+                if cues and not (cancel_event is not None and cancel_event.is_set()):
+                    _save_cached_whisper(video.video_id, lang, cues)
+            except Exception:
+                cues = []
+        if cancel_key and CANCEL_REGISTRY.is_cancelled(cancel_key):
+            raise JobCancelledError("Отменено пользователем.")
+        if cues:
+            transcript = cues
+            video.has_transcript = True
+            video.transcript_language = lang
+            video.transcript_source = "whisper"
+            video.captions_auto = False
+            video.has_word_timings = any(bool(c.words) for c in cues)
+
+    if signals is not None:
+        used = ["аудио-эмоции"]
+        if signals.has_video:
+            used.append("динамика кадра")
+        video.signals_used = used
+    return transcript, signals
+
+
+def _display_heatmap(heatmap: list, signals: Optional[MediaSignals]) -> list:
+    """YouTube 'Most Replayed' when present, otherwise the audio/visual energy curve."""
+    if heatmap:
+        return heatmap
+    if signals is not None:
+        return signals.to_heatmap()
+    return []
+
+
+
 @app.get("/api/health")
 def health() -> dict:
     ffmpeg_exe, ffmpeg_source = get_ffmpeg_info()
@@ -453,6 +636,7 @@ def health() -> dict:
         "version": "2.5.0",
         "has_env_gemini_key": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
         "whisper_available": is_whisper_available(),
+        "whisper": whisper_info(),
         "face_tracking_available": is_face_tracking_available(),
         "ffmpeg_source": ffmpeg_source,
         "detected_encoder": encoder_name,
@@ -690,19 +874,25 @@ async def api_upload_local_video(
             media_path.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=f"Не удалось обработать локальный файл: {exc}") from exc
 
-    # Detect audio-energy peaks so even uncaptioned local recordings highlight loud/emotional moments!
-    energy_hm = []
-    if video.duration > 15.0:
-        energy_hm = await asyncio.to_thread(detect_audio_energy_peaks, get_ffmpeg_exe(), media_path, video.duration)
-        if energy_hm:
-            video.has_heatmap = True
+    # Deep analysis: audio emotion + visual dynamics, plus automatic Whisper (instant on GPU)
+    allow_whisper = whisper_device() == "cuda" or video.duration <= 180.0
+    transcript, signals = await asyncio.to_thread(
+        _prepare_deep_analysis, video, [], media_path, None, None, None, None, allow_whisper
+    )
+    display_heatmap = _display_heatmap([], signals)
+    if display_heatmap:
+        video.has_heatmap = True
+    try:
+        meta_path.write_text(video.model_dump_json(indent=2), encoding="utf-8")
+    except Exception:
+        pass
 
     safe_mode = mode if mode in ("auto", "ai", "local_llm", "local") else "auto"
     safe_pacing = pacing_mode if pacing_mode in ("story", "montage") else "story"
     mode_used, notice, short_title, summary, clips, shorts = await analyze_video(
         video=video,
-        transcript=[],
-        heatmap=energy_hm,
+        transcript=transcript,
+        heatmap=[],
         chapters=[],
         target_duration=max(15, min(60, target_duration)),
         mode=safe_mode,
@@ -714,13 +904,15 @@ async def api_upload_local_video(
         local_llm_url=local_llm_url,
         local_llm_model=local_llm_model,
         pacing_mode=safe_pacing,
+        signals=signals,
     )
 
-    hint = (
-        "Аудио-пики определены автоматически! Нажмите «Распознать (Whisper)» для пословных субтитров."
-        if energy_hm
-        else "Локальный файл загружен! Нажмите «Распознать (Whisper)», чтобы получить точные субтитры и умный подбор хайлайтов по речи."
-    )
+    if transcript:
+        hint = "Речь распознана автоматически (Whisper) — моменты подобраны по смыслу, эмоциям и динамике кадра."
+    elif signals is not None:
+        hint = "Моменты подобраны по аудио-эмоциям и динамике кадра. Нажмите «Распознать речь (Whisper)» для субтитров и подбора по смыслу."
+    else:
+        hint = "Локальный файл загружен! Нажмите «Распознать речь (Whisper)», чтобы получить субтитры и умный подбор хайлайтов по речи."
     combined_notice = f"{notice} • {hint}" if notice else hint
 
     return AnalyzeResponse(
@@ -731,9 +923,9 @@ async def api_upload_local_video(
         overall_summary=summary,
         clips=clips,
         shorts=shorts,
-        heatmap=energy_hm,
+        heatmap=display_heatmap,
         chapters=[],
-        transcript=[],
+        transcript=transcript,
         whisper_available=is_whisper_available(),
     )
 
@@ -774,6 +966,20 @@ async def api_analyze(req: AnalyzeRequest) -> AnalyzeResponse:
             detail=f"Не удалось загрузить данные видео с YouTube: {exc}",
         ) from exc
 
+    # Deep analysis (audio emotion + Whisper on GPU); bounded so the synchronous request stays snappy
+    allow_whisper = whisper_device() == "cuda" and video.duration <= 2 * 3600
+    transcript, signals = await asyncio.to_thread(
+        _prepare_deep_analysis,
+        video,
+        transcript,
+        None,
+        req.cookies_browser,
+        req.proxy_url,
+        None,
+        None,
+        allow_whisper,
+    )
+
     mode_used, notice, short_title, summary, clips, shorts = await analyze_video(
         video=video,
         transcript=transcript,
@@ -789,6 +995,7 @@ async def api_analyze(req: AnalyzeRequest) -> AnalyzeResponse:
         local_llm_url=req.local_llm_url,
         local_llm_model=req.local_llm_model,
         pacing_mode=req.pacing_mode,
+        signals=signals,
     )
 
     return AnalyzeResponse(
@@ -799,7 +1006,7 @@ async def api_analyze(req: AnalyzeRequest) -> AnalyzeResponse:
         overall_summary=summary,
         clips=clips,
         shorts=shorts,
-        heatmap=heatmap,
+        heatmap=_display_heatmap(heatmap, signals),
         chapters=chapters,
         transcript=transcript,
         whisper_available=is_whisper_available(),
@@ -869,6 +1076,9 @@ def _run_transcribe_pipeline(job_id: str, req: TranscribeRequest) -> None:
             progress_cb=tr_cb,
         )
 
+        if cues:
+            _save_cached_whisper(req.video_id, detected_lang, cues)
+
         analysis_resp = None
         if req.reanalyze and cues:
             _update_transcribe_job(job_id, status="analyzing", progress=93, stage="Подбор хайлайтов по распознанному тексту...")
@@ -891,7 +1101,17 @@ def _run_transcribe_pipeline(job_id: str, req: TranscribeRequest) -> None:
             video.has_transcript = True
             video.transcript_language = detected_lang
             video.transcript_source = "whisper"
+            video.captions_auto = False
             video.has_word_timings = any(bool(c.words) for c in cues)
+
+            _, signals = _prepare_deep_analysis(
+                video,
+                cues,
+                local_media_path=audio_path if req.source_type == "local" else None,
+                cookies_browser=req.cookies_browser,
+                proxy_url=req.proxy_url,
+                allow_whisper=False,
+            )
 
             mode_used, notice, short_title, summary, clips, shorts = asyncio.run(
                 analyze_video(
@@ -909,6 +1129,7 @@ def _run_transcribe_pipeline(job_id: str, req: TranscribeRequest) -> None:
                     local_llm_url=req.local_llm_url,
                     local_llm_model=req.local_llm_model,
                     pacing_mode=req.pacing_mode,
+                    signals=signals,
                 )
             )
             analysis_resp = AnalyzeResponse(
@@ -919,7 +1140,7 @@ def _run_transcribe_pipeline(job_id: str, req: TranscribeRequest) -> None:
                 overall_summary=summary,
                 clips=clips,
                 shorts=shorts,
-                heatmap=heatmap,
+                heatmap=_display_heatmap(heatmap, signals),
                 chapters=chapters,
                 transcript=cues,
                 whisper_available=True,
@@ -1703,6 +1924,21 @@ def _run_batch_queue(queue_id: str, req: BatchQueueRequest) -> None:
 
             if CANCEL_REGISTRY.is_cancelled(queue_id):
                 break
+
+            def _q_progress(_pct: int, msg: str) -> None:
+                with QUEUE_LOCK:
+                    item.stage = msg
+
+            transcript, signals = _prepare_deep_analysis(
+                video,
+                transcript,
+                cookies_browser=req.cookies_browser,
+                proxy_url=req.proxy_url,
+                cancel_key=queue_id,
+                progress=_q_progress,
+            )
+            if CANCEL_REGISTRY.is_cancelled(queue_id):
+                break
             _, _, _, _, _, packs = asyncio.run(
                 analyze_video(
                     video=video,
@@ -1719,6 +1955,7 @@ def _run_batch_queue(queue_id: str, req: BatchQueueRequest) -> None:
                     local_llm_url=req.local_llm_url,
                     local_llm_model=req.local_llm_model,
                     pacing_mode=req.pacing_mode,
+                    signals=signals,
                 )
             )
             packs = packs or []
@@ -2104,13 +2341,8 @@ def _run_autopilot_pipeline(
             transcript = []
             heatmap = []
             chapters = []
-            if video.duration > 15.0:
-                _set_run(progress=16, stage="Поиск эмоциональных аудио-пиков...")
-                heatmap = detect_audio_energy_peaks(get_ffmpeg_exe(), local_media_path, video.duration)
-                if heatmap:
-                    video.has_heatmap = True
         else:
-            _set_run(status="analyzing", progress=10, stage="Загрузка видео и чистка субтитров...")
+            _set_run(status="analyzing", progress=10, stage="Загрузка данных видео и субтитров...")
             video, transcript, heatmap, chapters = fetch_video_bundle(
                 req.url,
                 cookies_browser=req.cookies_browser,
@@ -2119,39 +2351,22 @@ def _run_autopilot_pipeline(
             )
 
         _check_cancel()
-        _set_run(video=video, progress=20, stage="Поиск лучших сюжетных моментов...")
-
-        # Upfront full Whisper ONLY on short videos (<= 3 min) without captions; longer videos use ultra-fast clip-only Whisper below!
-        if not transcript and video.duration <= 180.0 and is_whisper_available():
-            try:
-                _set_run(progress=22, stage="Распознавание речи (Whisper) для субтитров...")
-                media_for_w = (
-                    local_media_path
-                    if local_media_path is not None
-                    else download_audio_cached(
-                        url=video.url,
-                        video_id=video.video_id,
-                        cache_dir=CACHE_DIR,
-                        cookies_browser=req.cookies_browser,
-                        proxy_url=req.proxy_url,
-                        cookies_file=cookies_file,
-                        cancel_key=run_id,
-                    )
-                )
-                _check_cancel()
-                lang, cues = transcribe_media(media_for_w, model_size="tiny")
-                if cues:
-                    transcript = cues
-                    video.has_transcript = True
-                    video.transcript_language = lang
-                    video.transcript_source = "whisper"
-                    video.has_word_timings = any(c.words for c in cues)
-            except JobCancelledError:
-                raise
-            except Exception:
-                pass
+        _set_run(video=video, progress=12, stage="Подготовка глубокого анализа (аудио, кадр, речь)...")
+        transcript, signals = _prepare_deep_analysis(
+            video,
+            transcript,
+            local_media_path=local_media_path,
+            cookies_browser=req.cookies_browser,
+            proxy_url=req.proxy_url,
+            cancel_key=run_id,
+            progress=lambda pct, msg: _set_run(progress=pct, stage=msg),
+        )
+        display_heatmap = _display_heatmap(heatmap, signals)
+        if display_heatmap and not video.has_heatmap:
+            video.has_heatmap = True
 
         _check_cancel()
+        _set_run(video=video, progress=24, stage="Поиск самых цепляющих моментов (хук → кульминация → развязка)...")
         mode_used, notice, short_title, overall_summary, clips, packs = asyncio.run(
             analyze_video(
                 video=video,
@@ -2167,6 +2382,7 @@ def _run_autopilot_pipeline(
                 local_llm_url=req.local_llm_url,
                 local_llm_model=req.local_llm_model,
                 pacing_mode=req.pacing_mode,
+                signals=signals,
             )
         )
 
@@ -2182,7 +2398,7 @@ def _run_autopilot_pipeline(
             overall_summary=overall_summary,
             clips=clips,
             shorts=packs,
-            heatmap=heatmap,
+            heatmap=display_heatmap,
             chapters=chapters,
             transcript=transcript,
             whisper_available=is_whisper_available(),
@@ -2240,7 +2456,7 @@ def _run_autopilot_pipeline(
                     w_lang, seg_cues = transcribe_clip_segments(
                         clip_entries=clip_entries,
                         ffmpeg_exe=get_ffmpeg_exe(),
-                        model_size="tiny",
+                        model_size="auto",
                         progress_cb=lambda p, m: _set_run(progress=p, stage=m),
                         cancel_event=CANCEL_REGISTRY.get_event(run_id),
                     )
@@ -2294,7 +2510,7 @@ def _run_autopilot_pipeline(
                 video=video,
                 clips=pk.clips,
                 transcript=transcript,
-                heatmap=heatmap,
+                heatmap=display_heatmap,
                 short_title=pk.short_title,
                 burn_subtitles=bool(transcript),
                 remove_silence=pkg["remove_silence"],

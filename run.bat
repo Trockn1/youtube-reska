@@ -29,6 +29,14 @@ if not exist ".venv\Scripts\python.exe" (
     )
 )
 
+where nvidia-smi >nul 2>&1
+if %errorlevel%==0 (
+    if not exist ".venv\Lib\site-packages\nvidia\cublas" (
+        echo [ClipPulse] Найдена видеокарта NVIDIA — устанавливаем CUDA-библиотеки для быстрого Whisper ^(~1.3 ГБ, один раз^)...
+        ".venv\Scripts\python.exe" -m pip install -r requirements-gpu.txt
+    )
+)
+
 set "HOST=127.0.0.1"
 set "PORT=8000"
 if not "%~1"=="" set "PORT=%~1"

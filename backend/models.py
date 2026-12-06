@@ -92,6 +92,8 @@ class ClipSegment(BaseModel):
     score: int = Field(default=80, ge=1, le=100)
     excerpt: str = ""
     enabled: bool = True
+    # Multi-signal engine breakdown (0..1): hook, interest, climax, payoff, density
+    signals: Optional[dict[str, float]] = None
 
 
 class ViralMetrics(BaseModel):
@@ -174,6 +176,8 @@ class VideoMeta(BaseModel):
     transcript_source: Optional[Literal["youtube", "whisper"]] = None
     has_word_timings: bool = False
     has_heatmap: bool = False
+    captions_auto: bool = False  # YouTube auto-generated captions (no punctuation, lower accuracy)
+    signals_used: list[str] = Field(default_factory=list)  # e.g. audio emotion, visual dynamics
 
 
 class AnalyzeResponse(BaseModel):
@@ -194,7 +198,7 @@ class TranscribeRequest(BaseModel):
     url: str
     video_id: str
     source_type: Literal["youtube", "local"] = "youtube"
-    model_size: Literal["tiny", "base", "small"] = "base"
+    model_size: Literal["auto", "tiny", "base", "small", "medium", "large-v3-turbo"] = "auto"
     language: Optional[str] = None
     reanalyze: bool = True
     target_duration: int = Field(default=55, ge=15, le=60)

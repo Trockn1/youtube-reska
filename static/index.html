@@ -506,9 +506,11 @@
                 <label class="inline-select inline-select-sm">
                   <span>Модель</span>
                   <select id="whisperModelSelect">
+                    <option value="auto" selected>Авто (лучшая для ПК)</option>
+                    <option value="large-v3-turbo">large-v3-turbo (макс. точность, GPU)</option>
+                    <option value="small">small (баланс для CPU)</option>
+                    <option value="base">base (быстрая)</option>
                     <option value="tiny">tiny (самая быстрая)</option>
-                    <option value="base" selected>base (баланс)</option>
-                    <option value="small">small (выше точность)</option>
                   </select>
                 </label>
                 <label class="uniq-check">

@@ -1770,7 +1770,7 @@
           url: state.analysis.video.url,
           video_id: state.analysis.video.video_id,
           source_type: state.analysis.video.source_type || "youtube",
-          model_size: els.whisperModelSelect.value || "base",
+          model_size: els.whisperModelSelect.value || "auto",
           reanalyze: els.whisperReanalyzeCheck.checked,
           target_duration: parseInt(els.targetDuration.value, 10) || 55,
           mode: els.analysisMode.value,
@@ -4984,6 +4984,10 @@
         const data = await resp.json();
         state.hasEnvGeminiKey = Boolean(data.has_env_gemini_key);
         state.whisperAvailable = Boolean(data.whisper_available);
+        if (data.whisper && data.whisper.available) {
+          const dev = data.whisper.device === "cuda" ? "GPU" : "CPU";
+          els.whisperStatusHint.textContent = `Whisper на ${dev} (модель по умолчанию: ${data.whisper.default_model}). Распознаётся автоматически, если у видео нет субтитров.`;
+        }
         state.hasCookiesFile = Boolean(data.has_cookies_file);
         state.detectedEncoder = data.detected_encoder || "libx264";
         const isGpu = state.detectedEncoder !== "libx264";

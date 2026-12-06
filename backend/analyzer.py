@@ -9,6 +9,16 @@ from typing import Optional
 
 import httpx
 
+from .highlight_engine import (
+    EMOTION_RX,
+    HOOK_RX,
+    PAYOFF_RX,
+    HighlightResult,
+    MediaSignals,
+    Moment,
+    find_viral_moments,
+    format_candidates_for_prompt,
+)
 from .models import (
     DEFAULT_GEMINI_MODEL,
     NICHE_PRESETS,
@@ -166,7 +176,10 @@ def compute_local_viral_metrics(
     # 1) Hook Score (0-100)
     hook_score = 58.0
     if hook_words_list:
-        hook_triggers = sum(1 for w in hook_words_list if w in HOOK_WORDS)
+        hook_triggers = max(
+            sum(1 for w in hook_words_list if w in HOOK_WORDS),
+            len(HOOK_RX.findall(hook_lower.replace("ё", "е"))),
+        )
         hook_score += min(20.0, hook_triggers * 8.0)
         if "?" in hook_text or "!" in hook_text:
             hook_score += 9.0
@@ -238,7 +251,10 @@ def compute_local_viral_metrics(
     # 5) Emotion Score (0-100)
     emotion_score = 55.0
     if all_words:
-        emo_hits = sum(1 for w in all_words if w in EMOTION_WORDS)
+        emo_hits = max(
+            sum(1 for w in all_words if w in EMOTION_WORDS),
+            len(EMOTION_RX.findall(lower_full.replace("ё", "е"))),
+        )
         exclam = full_text.count("!") + full_text.count("?")
         emotion_score += min(26.0, emo_hits * 7.5) + min(15.0, exclam * 3.5)
     else:
@@ -247,7 +263,10 @@ def compute_local_viral_metrics(
     # 6) Payoff / Ending Score (0-100)
     payoff_score = 62.0
     if tail_words:
-        pay_hits = sum(1 for w in tail_words if w in PAYOFF_WORDS)
+        pay_hits = max(
+            sum(1 for w in tail_words if w in PAYOFF_WORDS),
+            len(PAYOFF_RX.findall(tail_lower.replace("ё", "е"))),
+        )
         payoff_score += min(22.0, pay_hits * 8.0)
         if tail_text.rstrip().endswith((".", "!", "?")):
             payoff_score += 8.0
@@ -255,6 +274,24 @@ def compute_local_viral_metrics(
         payoff_score -= 22.0
     if total_dur >= 18.0:
         payoff_score += 4.0
+
+    # Blend in the multi-signal engine measurements (audio emotion, visual dynamics, climax, payoff)
+    sig_clips = [c for c in active if c.signals]
+    if sig_clips:
+        def _sig(c: ClipSegment, key: str) -> float:
+            return float(max(0.0, min(1.0, (c.signals or {}).get(key, 0.5))))
+
+        dur_w = [max(0.1, c.end - c.start) for c in sig_clips]
+        s_hook = _sig(sig_clips[0], "hook") if sig_clips[0] is first_clip else sum(_sig(c, "hook") for c in sig_clips) / len(sig_clips)
+        s_interest = sum(_sig(c, "interest") * w for c, w in zip(sig_clips, dur_w)) / sum(dur_w)
+        s_climax = max(_sig(c, "climax") for c in sig_clips)
+        s_payoff = _sig(sig_clips[-1], "payoff")
+        s_density = sum(_sig(c, "density") * w for c, w in zip(sig_clips, dur_w)) / sum(dur_w)
+        hook_score = 0.5 * hook_score + 0.5 * (30.0 + 70.0 * s_hook)
+        interest_score = 0.45 * interest_score + 0.55 * (32.0 + 68.0 * s_interest)
+        emotion_score = 0.55 * emotion_score + 0.45 * (30.0 + 70.0 * s_climax)
+        payoff_score = 0.55 * payoff_score + 0.45 * (30.0 + 70.0 * s_payoff)
+        retention_score = 0.8 * retention_score + 0.2 * (35.0 + 65.0 * s_density)
 
     hook_i = _clamp_score(hook_score, 15, 99)
     interest_i = _clamp_score(interest_score, 15, 99)
@@ -770,6 +807,7 @@ def _build_ai_analysis_prompt(
     custom_prompt: Optional[str],
     pacing_mode: str = "story",
     compact_limit: int = 28000,
+    candidates_text: str = "",
 ) -> str:
     heatmap_summary = ""
     if heatmap:
@@ -809,6 +847,15 @@ def _build_ai_analysis_prompt(
     )
 
     heatmap_line = f"- Пики интереса зрителей (Most Replayed / аудио-пики): {heatmap_summary}" if heatmap_summary else ""
+    candidates_block = (
+        "\nКандидаты, найденные анализом аудио-эмоций, динамики кадра, пиков пересмотров и речи "
+        "(уже выровнены по границам фраз, отсортированы по баллу):\n"
+        f"{candidates_text}\n"
+        "Предпочтительно выбирай из этих кандидатов (можно сдвигать границы на несколько секунд, "
+        "чтобы начать с хука и закончить на развязке), но если в транскрипте есть явно более сильный момент — бери его.\n"
+        if candidates_text
+        else ""
+    )
     chapters_line = f"- Главы видео:\n{chapters_summary}" if chapters_summary else ""
 
     preset_info = NICHE_PRESETS.get(niche_preset, NICHE_PRESETS["general"])
@@ -826,7 +873,7 @@ def _build_ai_analysis_prompt(
 - Общая длительность: {video.duration:.1f} секунд ({_format_ts(video.duration)})
 {heatmap_line}
 {chapters_line}
-
+{candidates_block}
 Транскрипт с таймкодами (в секундах):
 {compact_tx if compact_tx else '(Субтитры отсутствуют — ориентируйся на название, главы и пики интереса.)'}
 
@@ -1015,6 +1062,7 @@ async def analyze_with_local_llm(
     niche_preset: str = "general",
     custom_prompt: Optional[str] = None,
     pacing_mode: str = "story",
+    candidates_text: str = "",
 ) -> tuple[str, str, list[ClipSegment], list[ShortPack]]:
     """Run 100% free semantic Shorts analysis on local Ollama / LM Studio (OpenAI-compatible API)."""
     v1_url = _normalize_local_llm_base(base_url)
@@ -1045,6 +1093,7 @@ async def analyze_with_local_llm(
         custom_prompt=custom_prompt,
         pacing_mode=pacing_mode,
         compact_limit=14000,
+        candidates_text=candidates_text,
     )
 
     chat_url = f"{v1_url}/chat/completions"
@@ -1110,6 +1159,7 @@ async def analyze_with_gemini(
     niche_preset: str = "general",
     custom_prompt: Optional[str] = None,
     pacing_mode: str = "story",
+    candidates_text: str = "",
 ) -> tuple[str, str, list[ClipSegment], list[ShortPack]]:
     max_total = min(60, max(15, target_duration))
     requested_packs = max(1, min(5, int(shorts_count or 1)))
@@ -1127,6 +1177,7 @@ async def analyze_with_gemini(
         custom_prompt=custom_prompt,
         pacing_mode=pacing_mode,
         compact_limit=28000,
+        candidates_text=candidates_text,
     )
 
     models_to_try = [model]
@@ -1342,7 +1393,172 @@ def _score_local_candidates(
     return candidates
 
 
+def _engine_layout(duration: float, max_total: float, pacing_mode: str, requested_packs: int) -> dict:
+    """Clip length bounds and pack counts for story (1 coherent scene) vs montage (2-3 cuts)."""
+    if pacing_mode == "montage":
+        per_pack = 3 if max_total >= 40 else 2
+        if duration < 90:
+            per_pack = 2
+        max_len = max(8.0, min(24.0, max_total / per_pack))
+        min_len = max(6.0, max_len * 0.45)
+        target_len = max_len * 0.85
+    else:
+        per_pack = 1
+        max_len = max_total
+        min_len = max(15.0, min(max_total - 5.0, max_total * 0.5))
+        target_len = max_total * 0.85
+    max_possible = max(1, int(duration // max(18.0, max_total * 0.7)))
+    packs = max(1, min(requested_packs, max_possible))
+    return {
+        "per_pack": per_pack,
+        "min_len": min_len,
+        "max_len": max_len,
+        "target_len": target_len,
+        "packs": packs,
+        "min_gap": max(4.0 if pacing_mode == "story" else 2.5, min(12.0, duration * 0.02)),
+    }
+
+
+def run_highlight_engine(
+    video: VideoMeta,
+    transcript: list[TranscriptCue],
+    heatmap: list[HeatmapPoint],
+    chapters: list[ChapterInfo],
+    target_duration: int,
+    shorts_count: int = 1,
+    pacing_mode: str = "story",
+    signals: Optional[MediaSignals] = None,
+) -> Optional[HighlightResult]:
+    duration = video.duration
+    max_total = float(min(60, max(15, target_duration)))
+    if duration <= max_total:
+        return None
+    lay = _engine_layout(duration, max_total, pacing_mode, max(1, min(5, int(shorts_count or 1))))
+    try:
+        return find_viral_moments(
+            duration=duration,
+            transcript=transcript,
+            heatmap=heatmap,
+            chapters=chapters,
+            signals=signals,
+            count=lay["packs"] * lay["per_pack"],
+            min_len=lay["min_len"],
+            max_len=lay["max_len"],
+            target_len=lay["target_len"],
+            min_gap=lay["min_gap"],
+        )
+    except Exception:
+        return None
+
+
+def _moment_to_clip(m: Moment) -> ClipSegment:
+    return ClipSegment(
+        id=uuid.uuid4().hex[:8],
+        start=round(m.start, 2),
+        end=round(m.end, 2),
+        title=m.title or "Яркий момент",
+        reason=m.reason,
+        score=m.score100,
+        excerpt=m.excerpt,
+        signals={
+            "hook": round(m.hook, 3),
+            "interest": round(m.interest, 3),
+            "climax": round(m.climax, 3),
+            "payoff": round(m.payoff, 3),
+            "density": round(m.density, 3),
+        },
+    )
+
+
 def analyze_locally(
+    video: VideoMeta,
+    transcript: list[TranscriptCue],
+    heatmap: list[HeatmapPoint],
+    chapters: list[ChapterInfo],
+    target_duration: int,
+    shorts_count: int = 1,
+    niche_preset: str = "general",
+    pacing_mode: str = "story",
+    signals: Optional[MediaSignals] = None,
+    engine_result: Optional[HighlightResult] = None,
+) -> tuple[str, str, list[ClipSegment], list[ShortPack]]:
+    """
+    Multi-signal viral moment detector (audio emotion + visual dynamics + YouTube heatmap + speech meaning).
+    Falls back to the structural legacy heuristic when no signal at all is available.
+    """
+    duration = video.duration
+    max_total = float(min(60, max(15, target_duration)))
+    requested_packs = max(1, min(5, int(shorts_count or 1)))
+    if duration <= max_total:
+        return _analyze_locally_legacy(video, transcript, heatmap, chapters, target_duration, shorts_count, niche_preset, pacing_mode)
+
+    res = engine_result or run_highlight_engine(
+        video, transcript, heatmap, chapters, target_duration, shorts_count, pacing_mode, signals
+    )
+    if res is None or not res.moments:
+        return _analyze_locally_legacy(video, transcript, heatmap, chapters, target_duration, shorts_count, niche_preset, pacing_mode)
+
+    lay = _engine_layout(duration, max_total, pacing_mode, requested_packs)
+    per_pack = lay["per_pack"]
+    ranked = sorted(res.moments, key=lambda m: m.score, reverse=True)
+    groups: list[list[Moment]] = [ranked[i : i + per_pack] for i in range(0, len(ranked), per_pack)][: lay["packs"]]
+
+    metrics_heatmap = heatmap or (signals.to_heatmap() if signals is not None else [])
+    packs: list[ShortPack] = []
+    for pack_idx, group in enumerate(groups):
+        # Montage: open with the strongest hook, then keep the remaining cuts chronological
+        lead = max(group, key=lambda m: (m.hook * 0.6 + m.score * 0.4))
+        ordered = [lead] + sorted([m for m in group if m is not lead], key=lambda m: m.start)
+        picked = [_moment_to_clip(m) for m in ordered]
+        total = sum(c.end - c.start for c in picked)
+        if total > max_total + 0.5:
+            overflow = total - max_total
+            last = picked[-1]
+            last.end = round(max(last.start + 3.0, last.end - overflow), 2)
+        p_title = _build_hook_short_title(picked, transcript, video, pack_idx)
+        desc, tags, pin = _build_local_publishing_pack(p_title, video, picked, niche_preset=niche_preset)
+        vm = compute_local_viral_metrics(
+            video=video,
+            clips=picked,
+            transcript=transcript,
+            heatmap=metrics_heatmap,
+            short_title=p_title,
+        )
+        pack_dur = sum(c.end - c.start for c in picked)
+        packs.append(
+            ShortPack(
+                pack_id=f"pack_{uuid.uuid4().hex[:6]}",
+                short_title=p_title,
+                summary=(
+                    f"Шорт #{pack_idx + 1}: {len(picked)} фрагм. ({pack_dur:.0f} сек) • "
+                    f"оценка {vm.overall_score}/100 ({vm.viral_probability}% шанс залёта). {picked[0].reason}"
+                ),
+                score=vm.overall_score,
+                clips=picked,
+                description=desc,
+                hashtags=tags,
+                pinned_comment=pin,
+                viral_metrics=vm,
+            )
+        )
+
+    packs.sort(key=lambda p: p.score, reverse=True)
+    signal_desc = ", ".join(res.signals_used) if res.signals_used else "структуре ролика"
+    primary = packs[0]
+    if len(packs) == 1:
+        overall_summary = (
+            f"Мультисигнальный анализ ({signal_desc}): найден {len(primary.clips)} фрагм. "
+            f"общей длительностью {sum(c.end - c.start for c in primary.clips):.0f} сек."
+        )
+    else:
+        overall_summary = (
+            f"Мультисигнальный анализ ({signal_desc}): собрано {len(packs)} разных шортсов, "
+            f"отсортированы по шансу залёта."
+        )
+    return primary.short_title, overall_summary, primary.clips, packs
+
+
+def _analyze_locally_legacy(
     video: VideoMeta,
     transcript: list[TranscriptCue],
     heatmap: list[HeatmapPoint],
@@ -1527,7 +1743,10 @@ def _build_hook_short_title(
     pack_idx: int,
 ) -> str:
     """Create a punchy, unique Shorts headline from the clip's best spoken hook instead of repeating 'Title — Ч.1'."""
-    generic_prefixes = ("момент #", "пик интереса", "фрагмент #", "завязка", "основная мысль", "кульминация")
+    generic_prefixes = (
+        "момент #", "пик интереса", "фрагмент #", "завязка", "основная мысль", "кульминация",
+        "пик эмоций", "яркий момент",
+    )
     for clip in picked:
         t = (clip.title or "").strip()
         if len(t) >= 12 and not any(t.lower().startswith(g) for g in generic_prefixes):
@@ -1562,7 +1781,12 @@ def _build_hook_short_title(
         return clean[0].upper() + clean[1:]
 
     hooks = ["Самый неожиданный момент", "Главный поворот ролика", "Лучший хайлайт выпуска", "Момент, который все пересматривают", "Кульминация истории"]
-    base = re.sub(r"\s+", " ", video.title or "").strip()[:34].rstrip(" .-—|")
+    base = re.sub(r"\s+", " ", video.title or "").strip()
+    if len(base) > 34:
+        cut = base[:34]
+        sp = cut.rfind(" ")
+        base = cut[:sp] if sp >= 14 else cut
+    base = base.rstrip(" .,-—|:")
     tag = hooks[pack_idx % len(hooks)]
     return f"{tag}: {base}" if base else tag
 
@@ -1596,114 +1820,24 @@ async def analyze_video(
     local_llm_url: Optional[str] = None,
     local_llm_model: Optional[str] = None,
     pacing_mode: str = "story",
+    signals: Optional[MediaSignals] = None,
 ) -> tuple[str, Optional[str], str, str, list[ClipSegment], list[ShortPack]]:
     """
     Returns: (analysis_mode_used, notice, short_title, overall_summary, clips, shorts_packs)
-    Priority in 'auto' mode: Gemini API key -> Local LLM (Ollama/LM Studio) -> Local smart analyzer.
+    Priority in 'auto' mode: Gemini API key -> Local LLM (Ollama/LM Studio) -> Local multi-signal engine.
+    The multi-signal engine always runs first: its top candidates are handed to the LLM as grounded
+    hints and it is the fallback when no LLM is available.
     """
     effective_key = (gemini_api_key or "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
     effective_local_url = (local_llm_url or "").strip() or os.environ.get("CLIPPULSE_LOCAL_LLM_URL", "").strip()
     effective_local_model = (local_llm_model or "").strip() or os.environ.get("CLIPPULSE_LOCAL_LLM_MODEL", "").strip()
     resolved_model, model_notice = normalize_gemini_model(gemini_model)
 
-    if mode in ("auto", "ai") and effective_key:
-        try:
-            short_title, summary, clips, packs = await analyze_with_gemini(
-                video=video,
-                transcript=transcript,
-                heatmap=heatmap,
-                chapters=chapters,
-                target_duration=target_duration,
-                api_key=effective_key,
-                model=resolved_model,
-                shorts_count=shorts_count,
-                niche_preset=niche_preset,
-                custom_prompt=custom_prompt,
-                pacing_mode=pacing_mode,
-            )
-            return "ai", model_notice, short_title, summary, clips, packs
-        except Exception as exc:
-            if mode == "auto" and effective_local_url:
-                try:
-                    short_title, summary, clips, packs = await analyze_with_local_llm(
-                        video=video,
-                        transcript=transcript,
-                        heatmap=heatmap,
-                        chapters=chapters,
-                        target_duration=target_duration,
-                        base_url=effective_local_url,
-                        model=effective_local_model or None,
-                        shorts_count=shorts_count,
-                        niche_preset=niche_preset,
-                        custom_prompt=custom_prompt,
-                        pacing_mode=pacing_mode,
-                    )
-                    return "local_llm", f"Gemini недоступен — использован локальный ИИ ({effective_local_model or effective_local_url}).", short_title, summary, clips, packs
-                except Exception:
-                    pass
-            short_title, summary, clips, packs = analyze_locally(
-                video=video,
-                transcript=transcript,
-                heatmap=heatmap,
-                chapters=chapters,
-                target_duration=target_duration,
-                shorts_count=shorts_count,
-                niche_preset=niche_preset,
-                pacing_mode=pacing_mode,
-            )
-            prefix = "ИИ-анализ не сработал" if mode == "ai" else "Переключение на локальный анализ"
-            return (
-                "local",
-                f"{prefix} ({exc}). Использован локальный режим.",
-                short_title,
-                summary,
-                clips,
-                packs,
-            )
-
-    if mode in ("auto", "local_llm") and effective_local_url:
-        try:
-            short_title, summary, clips, packs = await analyze_with_local_llm(
-                video=video,
-                transcript=transcript,
-                heatmap=heatmap,
-                chapters=chapters,
-                target_duration=target_duration,
-                base_url=effective_local_url,
-                model=effective_local_model or None,
-                shorts_count=shorts_count,
-                niche_preset=niche_preset,
-                custom_prompt=custom_prompt,
-                pacing_mode=pacing_mode,
-            )
-            return "local_llm", f"Использован бесплатный локальный ИИ ({effective_local_model or effective_local_url}).", short_title, summary, clips, packs
-        except Exception as exc:
-            short_title, summary, clips, packs = analyze_locally(
-                video=video,
-                transcript=transcript,
-                heatmap=heatmap,
-                chapters=chapters,
-                target_duration=target_duration,
-                shorts_count=shorts_count,
-                niche_preset=niche_preset,
-                pacing_mode=pacing_mode,
-            )
-            return (
-                "local",
-                f"Локальный ИИ недоступен ({exc}) — использован быстрый локальный анализ.",
-                short_title,
-                summary,
-                clips,
-                packs,
-            )
-
-    notice = None
-    if mode == "ai" and not effective_key:
-        notice = "API-ключ Gemini не задан — выполнен локальный анализ. Добавьте ключ или локальный ИИ (Ollama) в настройках."
-    elif mode == "local_llm" and not effective_local_url:
-        notice = "Адрес локального ИИ (Ollama / LM Studio) не указан в настройках — выполнен локальный анализ."
-
-    short_title, summary, clips, packs = analyze_locally(
+    engine = run_highlight_engine(
+        video, transcript, heatmap, chapters, target_duration, shorts_count, pacing_mode, signals
+    )
+    candidates_text = format_candidates_for_prompt(engine.top_candidates) if engine and engine.top_candidates else ""
+    llm_kwargs = dict(
         video=video,
         transcript=transcript,
         heatmap=heatmap,
@@ -1711,8 +1845,56 @@ async def analyze_video(
         target_duration=target_duration,
         shorts_count=shorts_count,
         niche_preset=niche_preset,
+        custom_prompt=custom_prompt,
         pacing_mode=pacing_mode,
+        candidates_text=candidates_text,
     )
+
+    def _local() -> tuple[str, str, list[ClipSegment], list[ShortPack]]:
+        return analyze_locally(
+            video=video,
+            transcript=transcript,
+            heatmap=heatmap,
+            chapters=chapters,
+            target_duration=target_duration,
+            shorts_count=shorts_count,
+            niche_preset=niche_preset,
+            pacing_mode=pacing_mode,
+            signals=signals,
+            engine_result=engine,
+        )
+
+    errors: list[str] = []
+    if mode in ("auto", "ai") and effective_key:
+        try:
+            short_title, summary, clips, packs = await analyze_with_gemini(
+                api_key=effective_key, model=resolved_model, **llm_kwargs
+            )
+            return "ai", model_notice, short_title, summary, clips, packs
+        except Exception as exc:
+            errors.append(f"Gemini: {exc}")
+
+    if mode in ("auto", "local_llm") and effective_local_url:
+        try:
+            short_title, summary, clips, packs = await analyze_with_local_llm(
+                base_url=effective_local_url, model=effective_local_model or None, **llm_kwargs
+            )
+            note = f"Использован бесплатный локальный ИИ ({effective_local_model or effective_local_url})."
+            if errors:
+                note = f"Gemini недоступен — использован локальный ИИ ({effective_local_model or effective_local_url})."
+            return "local_llm", note, short_title, summary, clips, packs
+        except Exception as exc:
+            errors.append(f"Локальный ИИ: {exc}")
+
+    notice: Optional[str] = None
+    if errors:
+        notice = f"ИИ-анализ не сработал ({'; '.join(e[:160] for e in errors)}). Использован локальный мультисигнальный анализ."
+    elif mode == "ai" and not effective_key:
+        notice = "API-ключ Gemini не задан — выполнен локальный анализ. Добавьте ключ или локальный ИИ (Ollama) в настройках."
+    elif mode == "local_llm" and not effective_local_url:
+        notice = "Адрес локального ИИ (Ollama / LM Studio) не указан в настройках — выполнен локальный анализ."
+
+    short_title, summary, clips, packs = _local()
     return "local", notice, short_title, summary, clips, packs
 
 
