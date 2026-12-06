@@ -1687,7 +1687,6 @@ def _analyze_locally_legacy(
         for p in picked:
             global_used.append((p.start, p.end))
 
-        pack_score = int(round(sum(c.score for c in picked) / len(picked)))
         pack_dur = sum(c.end - c.start for c in picked)
         p_title = _build_hook_short_title(picked, transcript, video, pack_idx)
 

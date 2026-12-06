@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import glob
+import importlib
 import os
 import subprocess
 import sys
@@ -22,7 +23,7 @@ CPU_DEFAULT_MODEL = "small"
 
 def is_whisper_available() -> bool:
     try:
-        import faster_whisper  # noqa: F401
+        importlib.import_module("faster_whisper")
         return True
     except Exception:
         return False

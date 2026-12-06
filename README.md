@@ -60,6 +60,17 @@
 ./run.sh
 ```
 
+## Структура кода
+| Модуль `backend/` | Что внутри |
+|---|---|
+| `main.py` | создание FastAPI-приложения, middleware, подключение роутеров и статики |
+| `routes_system.py` · `routes_analyze.py` | health, хранилище, кэш, cookies, ассеты · загрузка, анализ, балл виральности, Whisper |
+| `render_jobs.py` · `batch_queue.py` · `autopilot.py` · `profiles.py` | рендер и задачи · пакетная очередь · автопилот · профили каналов |
+| `deep_analysis.py` | подготовка сигналов, расшифровки и таймкодов зрителей для движка |
+| `paths.py` · `state.py` · `web_common.py` | папки данных · реестры задач в памяти · общие хелперы |
+| `highlight_engine.py` · `audio_events.py` · `publish_text.py` | поиск моментов · нейросеть смеха/реакций · текст для публикации |
+| `analyzer.py` · `renderer.py` · `youtube_service.py` · `whisper_service.py` | ИИ/локальный анализ · сборка видео (FFmpeg) · YouTube · распознавание речи |
+
 ## Тесты
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v

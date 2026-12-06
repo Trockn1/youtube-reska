@@ -18,6 +18,7 @@ from backend.analyzer import (
     compute_local_viral_metrics,
     normalize_gemini_model,
 )
+from backend import paths as paths_mod
 from backend.main import _build_content_disposition, app
 from backend.models import (
     DEFAULT_GEMINI_MODEL,
@@ -55,6 +56,23 @@ from backend.youtube_service import (
     prune_cache,
     validate_youtube_url,
 )
+
+# The API lives in several modules (routes_analyze, batch_queue, autopilot, render_jobs, ...), each of which
+# imported the pipeline functions by name: replace a function everywhere the app can call it from.
+_APP_MODULES = ("deep_analysis", "routes_analyze", "render_jobs", "batch_queue", "autopilot", "routes_system")
+
+
+def _patch_app(monkeypatch, name: str, value) -> None:
+    import importlib
+
+    hit = False
+    for mod_name in _APP_MODULES:
+        mod = importlib.import_module(f"backend.{mod_name}")
+        if hasattr(mod, name):
+            monkeypatch.setattr(mod, name, value)
+            hit = True
+    assert hit, name
+
 
 
 def _create_synthetic_video(out_path: Path, duration: float = 8.0) -> Path:
@@ -304,9 +322,8 @@ def test_generate_ass_overlay_scales(tmp_path: Path):
 
 
 def test_api_endpoints_and_cyrillic_download(tmp_path: Path, monkeypatch):
-    import backend.main as main_mod
 
-    monkeypatch.setattr(main_mod, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(paths_mod, "OUTPUT_DIR", tmp_path)
     # Create fake rendered video with Cyrillic download filename
     job_id = "testjob99"
     (tmp_path / f"{job_id}.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * 512)
@@ -589,14 +606,13 @@ def test_music_ducking_loudnorm_watermark_ken_burns_and_gpu_detect(tmp_path: Pat
 
 
 def test_local_upload_srt_zip_and_cookies_api(tmp_path: Path, monkeypatch):
-    import backend.main as main_mod
 
-    monkeypatch.setattr(main_mod, "OUTPUT_DIR", tmp_path / "out")
-    monkeypatch.setattr(main_mod, "UPLOADS_DIR", tmp_path / "uploads")
-    monkeypatch.setattr(main_mod, "MUSIC_DIR", tmp_path / "music")
-    monkeypatch.setattr(main_mod, "WATERMARK_DIR", tmp_path / "wm")
-    monkeypatch.setattr(main_mod, "COOKIES_FILE", tmp_path / "cookies.txt")
-    for d in (main_mod.OUTPUT_DIR, main_mod.UPLOADS_DIR, main_mod.MUSIC_DIR, main_mod.WATERMARK_DIR):
+    monkeypatch.setattr(paths_mod, "OUTPUT_DIR", tmp_path / "out")
+    monkeypatch.setattr(paths_mod, "UPLOADS_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(paths_mod, "MUSIC_DIR", tmp_path / "music")
+    monkeypatch.setattr(paths_mod, "WATERMARK_DIR", tmp_path / "wm")
+    monkeypatch.setattr(paths_mod, "COOKIES_FILE", tmp_path / "cookies.txt")
+    for d in (paths_mod.OUTPUT_DIR, paths_mod.UPLOADS_DIR, paths_mod.MUSIC_DIR, paths_mod.WATERMARK_DIR):
         d.mkdir(parents=True, exist_ok=True)
 
     client = TestClient(app)
@@ -622,10 +638,10 @@ def test_local_upload_srt_zip_and_cookies_api(tmp_path: Path, monkeypatch):
 
     # 2) ZIP export with MP4 + cover JPG + SRT + publish description
     jid = "zipjob01"
-    (main_mod.OUTPUT_DIR / f"{jid}.mp4").write_bytes(b"FAKE_MP4_DATA" * 64)
-    (main_mod.OUTPUT_DIR / f"{jid}_cover.jpg").write_bytes(b"\xff\xd8\xff\xe0FAKE_JPG" * 32)
-    (main_mod.OUTPUT_DIR / f"{jid}.srt").write_text("1\n00:00:00,000 --> 00:00:02,000\nПривет\n", encoding="utf-8")
-    (main_mod.OUTPUT_DIR / f"{jid}.json").write_text(
+    (paths_mod.OUTPUT_DIR / f"{jid}.mp4").write_bytes(b"FAKE_MP4_DATA" * 64)
+    (paths_mod.OUTPUT_DIR / f"{jid}_cover.jpg").write_bytes(b"\xff\xd8\xff\xe0FAKE_JPG" * 32)
+    (paths_mod.OUTPUT_DIR / f"{jid}.srt").write_text("1\n00:00:00,000 --> 00:00:02,000\nПривет\n", encoding="utf-8")
+    (paths_mod.OUTPUT_DIR / f"{jid}.json").write_text(
         json.dumps(
             {
                 "job_id": jid,
@@ -817,9 +833,8 @@ def test_scene_cut_snap_char_wrap_natural_boundaries_and_cover_regen(tmp_path: P
     assert ne == 10.5  # snapped cleanly to exclamation mark end
 
     # 4) Custom frame cover regeneration endpoint + synced_clips in meta_out
-    import backend.main as main_mod
 
-    monkeypatch.setattr(main_mod, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(paths_mod, "OUTPUT_DIR", tmp_path)
     jid = "covjob1"
     src = _create_synthetic_video(tmp_path / f"{jid}.mp4", duration=3.0)
     (tmp_path / f"{jid}.json").write_text(
@@ -1106,9 +1121,9 @@ def test_sfx_micro_zoom_and_seamless_loop_e2e_render(tmp_path: Path):
 def test_channel_profiles_and_batch_url_queue_filtering(tmp_path: Path, monkeypatch):
     import time as _time
     import backend.main as main_mod
-    from backend.models import AnalyzeResponse, ShortPack, ViralMetrics
+    from backend.models import ShortPack, ViralMetrics
 
-    monkeypatch.setattr(main_mod, "PROFILES_FILE", tmp_path / "profiles.json")
+    monkeypatch.setattr(paths_mod, "PROFILES_FILE", tmp_path / "profiles.json")
     client = TestClient(app)
 
     # 1) Channel Profiles CRUD
@@ -1186,9 +1201,9 @@ def test_channel_profiles_and_batch_url_queue_filtering(tmp_path: Path, monkeypa
             main_mod.JOBS[jid] = rj
         return rj
 
-    monkeypatch.setattr(main_mod, "fetch_video_bundle", _fake_bundle)
-    monkeypatch.setattr(main_mod, "analyze_video", _fake_analyze)
-    monkeypatch.setattr(main_mod, "_enqueue_render_job", _fake_enqueue)
+    _patch_app(monkeypatch, "fetch_video_bundle", _fake_bundle)
+    _patch_app(monkeypatch, "analyze_video", _fake_analyze)
+    _patch_app(monkeypatch, "_enqueue_render_job", _fake_enqueue)
 
     r_q = client.post(
         "/api/queue/batch",
@@ -1272,11 +1287,11 @@ def test_autopilot_smart_packaging_and_upload_e2e(tmp_path: Path, monkeypatch):
     import backend.main as main_mod
     from backend.reframe_service import detect_scene_framing_profile
 
-    monkeypatch.setattr(main_mod, "OUTPUT_DIR", tmp_path / "out")
-    monkeypatch.setattr(main_mod, "UPLOADS_DIR", tmp_path / "uploads")
-    monkeypatch.setattr(main_mod, "CACHE_DIR", tmp_path / "cache")
-    monkeypatch.setattr(main_mod, "is_whisper_available", lambda: False)
-    for d in (main_mod.OUTPUT_DIR, main_mod.UPLOADS_DIR, main_mod.CACHE_DIR):
+    monkeypatch.setattr(paths_mod, "OUTPUT_DIR", tmp_path / "out")
+    monkeypatch.setattr(paths_mod, "UPLOADS_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(paths_mod, "CACHE_DIR", tmp_path / "cache")
+    _patch_app(monkeypatch, "is_whisper_available", lambda: False)
+    for d in (paths_mod.OUTPUT_DIR, paths_mod.UPLOADS_DIR, paths_mod.CACHE_DIR):
         d.mkdir(parents=True, exist_ok=True)
 
     src = _create_synthetic_video(tmp_path / "cartoon_wide.mp4", duration=4.0)
@@ -1318,14 +1333,13 @@ def test_autopilot_smart_packaging_and_upload_e2e(tmp_path: Path, monkeypatch):
     assert it["status"] == "done"
     assert it["output_url"]
     assert it["satisfying_mode"] is not None
-    assert (main_mod.OUTPUT_DIR / f"{it['job_id']}.mp4").exists()
+    assert (paths_mod.OUTPUT_DIR / f"{it['job_id']}.mp4").exists()
 
 
 def test_autopilot_youtube_url_path_and_backend_contract_audit(tmp_path: Path, monkeypatch):
     import ast
     import inspect
     import time as _time
-    import backend.main as main_mod
     import backend.youtube_service as ys
     import backend.analyzer as az
     import backend.renderer as rn
@@ -1352,11 +1366,11 @@ def test_autopilot_youtube_url_path_and_backend_contract_audit(tmp_path: Path, m
                     funcs[node.func.id].bind(*pos, **kw)
 
     # 2) Exercise YouTube URL Autopilot path with real 4-tuple return from fetch_video_bundle
-    monkeypatch.setattr(main_mod, "OUTPUT_DIR", tmp_path / "out")
-    monkeypatch.setattr(main_mod, "CACHE_DIR", tmp_path / "cache")
-    monkeypatch.setattr(main_mod, "is_whisper_available", lambda: False)
-    main_mod.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    main_mod.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(paths_mod, "OUTPUT_DIR", tmp_path / "out")
+    monkeypatch.setattr(paths_mod, "CACHE_DIR", tmp_path / "cache")
+    _patch_app(monkeypatch, "is_whisper_available", lambda: False)
+    paths_mod.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    paths_mod.CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
     src = _create_synthetic_video(tmp_path / "yt_sample.mp4", duration=4.0)
     fake_meta = VideoMeta(
@@ -1375,11 +1389,8 @@ def test_autopilot_youtube_url_path_and_backend_contract_audit(tmp_path: Path, m
         TranscriptCue(start=2.1, end=3.8, text="Смотри этот поворот до конца!"),
     ]
 
-    monkeypatch.setattr(main_mod, "fetch_video_bundle", lambda *a, **kw: (fake_meta, fake_tx, [], []))
-    monkeypatch.setattr(
-        main_mod,
-        "download_clips_media",
-        lambda url, video_id, clips, **kw: [(src, float(c.start), float(c.end)) for c in clips],
+    _patch_app(monkeypatch, "fetch_video_bundle", lambda *a, **kw: (fake_meta, fake_tx, [], []))
+    _patch_app(monkeypatch, "download_clips_media", lambda url, video_id, clips, **kw: [(src, float(c.start), float(c.end)) for c in clips],
     )
 
     client = TestClient(app)
@@ -1402,7 +1413,7 @@ def test_autopilot_youtube_url_path_and_backend_contract_audit(tmp_path: Path, m
     assert final_run["status"] == "done", f"YouTube Autopilot failed: {final_run.get('error')}"
     assert len(final_run["items"]) == 1
     assert final_run["items"][0]["status"] == "done"
-    assert (main_mod.OUTPUT_DIR / f"{final_run['items'][0]['job_id']}.mp4").exists()
+    assert (paths_mod.OUTPUT_DIR / f"{final_run['items'][0]['job_id']}.mp4").exists()
 
 
 def test_download_clips_media_timeout_and_full_download_strategy(tmp_path: Path, monkeypatch):
@@ -1515,8 +1526,8 @@ def test_satisfying_broken_pipe_fallback_and_autopilot_disk_persistence(tmp_path
     assert v_path.exists() and v_path.stat().st_size > 1000
 
     # 2) Finished Autopilot runs survive server restart via OUTPUT_DIR persistence & don't pollute /api/history
-    monkeypatch.setattr(main_mod, "OUTPUT_DIR", tmp_path / "out")
-    main_mod.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(paths_mod, "OUTPUT_DIR", tmp_path / "out")
+    paths_mod.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     saved_run = AutopilotRun(
         run_id="auto_persist1",
         status="done",
@@ -1773,18 +1784,18 @@ def test_cancel_registry_quick_rebuild_and_storage_management(tmp_path: Path, mo
     assert (time.monotonic() - t0) < 3.0
 
     # 2) Storage stats, upload auto-prune (>24h), outputs old cleanup, and 1-click quick rebuild E2E
-    monkeypatch.setattr(main_mod, "OUTPUT_DIR", tmp_path / "out")
-    monkeypatch.setattr(main_mod, "UPLOADS_DIR", tmp_path / "uploads")
-    monkeypatch.setattr(main_mod, "CACHE_DIR", tmp_path / "cache")
-    monkeypatch.setattr(main_mod, "is_whisper_available", lambda: False)
-    for d in (main_mod.OUTPUT_DIR, main_mod.UPLOADS_DIR, main_mod.CACHE_DIR):
+    monkeypatch.setattr(paths_mod, "OUTPUT_DIR", tmp_path / "out")
+    monkeypatch.setattr(paths_mod, "UPLOADS_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(paths_mod, "CACHE_DIR", tmp_path / "cache")
+    _patch_app(monkeypatch, "is_whisper_available", lambda: False)
+    for d in (paths_mod.OUTPUT_DIR, paths_mod.UPLOADS_DIR, paths_mod.CACHE_DIR):
         d.mkdir(parents=True, exist_ok=True)
 
-    old_up = main_mod.UPLOADS_DIR / "stale_upload.mp4"
+    old_up = paths_mod.UPLOADS_DIR / "stale_upload.mp4"
     old_up.write_bytes(b"1" * 4096)
     old_ts = time.time() - 30 * 3600
     os.utime(old_up, (old_ts, old_ts))
-    fresh_up = main_mod.UPLOADS_DIR / "fresh_upload.mp4"
+    fresh_up = paths_mod.UPLOADS_DIR / "fresh_upload.mp4"
     fresh_up.write_bytes(b"2" * 4096)
 
     removed_up = main_mod._prune_old_uploads(max_age_hours=24.0)
@@ -1797,7 +1808,7 @@ def test_cancel_registry_quick_rebuild_and_storage_management(tmp_path: Path, mo
     assert r_st.json()["uploads"]["file_count"] == 1
 
     # Render a quick local Short via /api/render -> verify .req.json saved -> call /api/jobs/{id}/rebuild!
-    src = _create_synthetic_video(main_mod.UPLOADS_DIR / "loc_reb1.mp4", duration=3.5)
+    _create_synthetic_video(paths_mod.UPLOADS_DIR / "loc_reb1.mp4", duration=3.5)
     r_rend = client.post(
         "/api/render",
         json={
@@ -1822,7 +1833,7 @@ def test_cancel_registry_quick_rebuild_and_storage_management(tmp_path: Path, mo
         time.sleep(0.25)
     assert j["status"] == "done", j.get("error")
     assert j["can_rebuild"] is True
-    assert (main_mod.OUTPUT_DIR / f"{orig_id}.req.json").exists()
+    assert (paths_mod.OUTPUT_DIR / f"{orig_id}.req.json").exists()
 
     r_reb = client.post(
         f"/api/jobs/{orig_id}/rebuild",

@@ -1082,7 +1082,6 @@ def download_clips_media(
     """
     cache_dir.mkdir(parents=True, exist_ok=True)
     safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", video_id)
-    full_mp4 = cache_dir / f"{safe_id}.mp4"
 
     # Reuse full cache immediately if already downloaded and valid (.mp4/.mkv/.webm)
     cached_full = _find_cached_full_media(cache_dir, safe_id, get_ffmpeg_exe())

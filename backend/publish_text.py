@@ -250,7 +250,7 @@ def build_pinned_comment(clips: list[ClipSegment], clip_text: str, short_title: 
     if "Аплодисменты" in reasons:
         return "Заслуженные овации? Пишите своё мнение 👇"
     if "Зрители отметили" in reasons:
-        return "Этот момент зрители пересматривают чаще всего. А вам как? 👇"
+        return "Именно этот момент зрители отмечают в комментариях. А вам как? 👇"
     if "Крик" in reasons:
         return "Как бы вы отреагировали на его месте? 😱"
     pool = [
