@@ -193,7 +193,7 @@ BUILTIN_PROFILES: list[ChannelProfile] = [
                 "speed": 1.06,
                 "audio_pitch": True,
                 "progress_bar": True,
-                "top_hook_banner": True,
+                "top_hook_banner": False,
                 "hook_banner_duration": 3.0,
                 "sfx_transitions": True,
                 "seamless_loop": False,
@@ -236,7 +236,7 @@ BUILTIN_PROFILES: list[ChannelProfile] = [
                 "speed": 1.04,
                 "audio_pitch": True,
                 "progress_bar": True,
-                "top_hook_banner": True,
+                "top_hook_banner": False,
                 "hook_banner_duration": 3.0,
                 "sfx_transitions": True,
                 "seamless_loop": False,
@@ -279,7 +279,7 @@ BUILTIN_PROFILES: list[ChannelProfile] = [
                 "speed": 1.04,
                 "audio_pitch": False,
                 "progress_bar": True,
-                "top_hook_banner": True,
+                "top_hook_banner": False,
                 "hook_banner_duration": 3.0,
                 "sfx_transitions": True,
                 "seamless_loop": False,
@@ -322,7 +322,7 @@ BUILTIN_PROFILES: list[ChannelProfile] = [
                 "speed": 1.04,
                 "audio_pitch": False,
                 "progress_bar": True,
-                "top_hook_banner": True,
+                "top_hook_banner": False,
                 "hook_banner_duration": 3.0,
                 "sfx_transitions": True,
                 "seamless_loop": True,
@@ -1675,6 +1675,10 @@ def api_rebuild_job(job_id: str, patch: RebuildJobRequest) -> RenderJob:
     if patch.crop_mode is not None:
         updates["crop_mode"] = patch.crop_mode
 
+    # Old autopilot recipes burned the title as a top banner over the first seconds (duplicates subtitles) -> drop it
+    if base_req.uniqualization.top_hook_banner:
+        uniq_updates["top_hook_banner"] = False
+
     if uniq_updates:
         updates["uniqualization"] = base_req.uniqualization.model_copy(update=uniq_updates)
 
@@ -2205,7 +2209,7 @@ def _choose_autopilot_packaging(
 
     if has_transcript:
         badge_parts.append("Hormozi" if sub_style == "hormozi" else "Караоке")
-    badge_parts.append("SFX + Хук")
+    badge_parts.append("SFX")
 
     uniq = UniqualizationOptions(
         enabled=True,
@@ -2217,7 +2221,7 @@ def _choose_autopilot_packaging(
         speed=1.04,
         audio_pitch=False,
         progress_bar=True,
-        top_hook_banner=True,
+        top_hook_banner=False,
         hook_banner_duration=3.0,
         sfx_transitions=True,
         seamless_loop=False,

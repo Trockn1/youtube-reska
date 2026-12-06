@@ -143,7 +143,7 @@
       speed: 1.08,
       audio_pitch: true,
       progress_bar: true,
-      top_hook_banner: true,
+      top_hook_banner: false,
       hook_banner_duration: 3.0,
       sfx_transitions: true,
       seamless_loop: false,

@@ -3830,3 +3830,15 @@ body {
   gap: 6px;
   align-items: center;
 }
+
+/* Fullscreen playback: show the whole Short (9:16 or 16:9) without cropping or zooming.
+   Card players use object-fit: cover, which would otherwise crop the vertical video to the screen. */
+video:fullscreen {
+  object-fit: contain !important;
+  background: #000;
+}
+
+video:-webkit-full-screen {
+  object-fit: contain !important;
+  background: #000;
+}

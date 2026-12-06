@@ -1289,7 +1289,7 @@ def test_autopilot_smart_packaging_and_upload_e2e(tmp_path: Path, monkeypatch):
     p2 = main_mod._choose_autopilot_packaging("auto", "wide", idx=2, has_transcript=True, run_seed=0)
     assert p0["crop_mode"] == "blur"
     assert len({p0["satisfying_mode"], p1["satisfying_mode"], p2["satisfying_mode"]}) == 3
-    assert p0["uniqualization"].top_hook_banner is True
+    assert p0["uniqualization"].top_hook_banner is False
     assert p0["uniqualization"].sfx_transitions is True
 
     # Full E2E POST /api/autopilot/upload -> renders ready vertical 9:16 MP4 automatically!
