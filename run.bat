@@ -45,5 +45,5 @@ echo.
 echo [ClipPulse] Запуск сервера на http://%HOST%:%PORT% ...
 echo [ClipPulse] Нажмите Ctrl+C для остановки.
 echo.
-".venv\Scripts\python.exe" -m uvicorn backend.main:app --host %HOST% --port %PORT%
+".venv\Scripts\python.exe" -m uvicorn backend.main:app --host %HOST% --port %PORT% --timeout-graceful-shutdown 3
 endlocal

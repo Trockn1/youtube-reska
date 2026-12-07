@@ -6,8 +6,14 @@ import pytest
 from backend import audio_events
 from backend.highlight_engine import STEP, MediaSignals, find_viral_moments
 from backend.models import ClipSegment, TranscriptCue, VideoMeta
-from backend.publish_text import build_publish_pack, extract_keywords
-from backend.youtube_service import parse_comment_timestamps
+from backend.publish_text import (
+    build_hashtags,
+    build_publish_pack,
+    canonical_forms,
+    detect_niche,
+    extract_keywords,
+)
+from backend.youtube_service import _author_tags, parse_comment_timestamps
 
 
 def _video(duration: float, vid: str = "pub1") -> VideoMeta:
@@ -140,3 +146,43 @@ def test_publish_pack_uses_names_topic_and_source():
     assert "смех" in pp.pinned_comment.lower()
     kws = extract_keywords("мы просто идём дальше и замечательно смотрим вокруг", "", "")
     assert kws == []  # ordinary words said once never become hashtags
+
+
+def _meta(title: str, tags=(), categories=(), source_type="youtube") -> VideoMeta:
+    return VideoMeta(video_id="n1", url="", title=title, channel="Канал", duration=60.0, thumbnail="",
+                     tags=list(tags), categories=list(categories), source_type=source_type)
+
+
+def test_niche_and_game_tags_come_from_youtube_metadata():
+    dota = _meta("DOTA 2 репортёр весь 1 сезон", tags=["Dota", "Dota2", "репортёр"], categories=["People & Blogs"])
+    assert detect_niche(dota) == ("gaming", ["#dota2", "#дота2"])
+    cartoon = _meta("AMONG US МУЛЬТИК. АНИМАЦИЯ", tags=["мультик among us", "анимация", "among_us"])
+    assert detect_niche(cartoon) == ("animation", ["#amongus", "#амонгас"])  # a cartoon about a game
+    lecture = _meta("Булгаков и Сталин", tags=["уроки истории", "история"], categories=["Education"])
+    assert detect_niche(lecture) == ("history", [])
+    assert detect_niche(_meta("Моя история: как я провёл лето")) == (None, [])  # "story", not history
+
+    tags = build_hashtags(["дота", "репортёр"], "general", "Mr. Almaz", topic_tags=["#dota2", "#дота2"],
+                          detected_niche="gaming")
+    assert tags[:3] == ["#shorts", "#dota2", "#дота2"] and "#игры" in tags and "#интересно" not in tags
+    assert "#дота" not in tags and "#репортёр" in tags and len(tags) <= 8  # one topic takes one slot
+    chosen = build_hashtags([], "podcast", "", topic_tags=["#dota2", "#дота2"], detected_niche="gaming")
+    assert "#подкаст" in chosen and "#dota2" in chosen and "#игры" not in chosen  # the user's niche wins
+    assert build_hashtags([], "general", "") == ["#shorts", "#интересно"]  # nothing known -> as before
+
+
+def test_hashtags_use_the_searchable_form_of_a_word():
+    speech = "Булгаков писал ночью. Булгакову позвонили. О Булгакове спорят. Он уехал на Кавказ, жил на Кавказе."
+    assert canonical_forms(["булгакову", "кавказе"], speech, []) == ["булгаков", "кавказ"]
+    assert canonical_forms(["булгакова"], "", ["михаил булгаков", "мастер и маргарита"]) == ["булгаков"]
+    assert canonical_forms(["сталинграда"], "Сталин. Сталинград. Под Сталинградом", []) == ["сталинград"]
+    assert extract_keywords("он смотрит и смотрит, говорит и говорит", "", "") == []  # verbs are not topics
+
+
+def test_local_file_game_from_speech_and_author_hashtags():
+    local = _meta("запись_obs_2026", source_type="local")
+    speech = "ну что, заходим в доту. дота сегодня тяжёлая. в доте так всегда. люблю доту"
+    assert detect_niche(local, speech) == ("gaming", ["#dota2", "#дота2"])
+    assert detect_niche(local, "один раз сказал дота") == (None, [])
+    info = {"tags": ["Dota 2", "dota 2"], "description": "Смотри https://site.ru/page#top и #анимация #among_us &#38;"}
+    assert _author_tags(info) == ["Dota 2", "анимация", "among_us"]

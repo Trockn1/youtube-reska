@@ -22,14 +22,15 @@ from .models import (
     SUPPORTED_SUBTITLE_FONTS,
     StorageStats,
 )
-from .paths import ALLOWED_MUSIC_EXTS, ALLOWED_WM_EXTS
+from .ad_insert import AD_MAX_SECONDS, AD_MIN_SECONDS, probe_media
+from .paths import ALLOWED_MUSIC_EXTS, ALLOWED_VIDEO_EXTS, ALLOWED_WM_EXTS
 from .reframe_service import is_face_tracking_available
 from .renderer import detect_best_video_encoder
 from .satisfying_bg import SATISFYING_MODES
 from .state import JOBS, JOBS_LOCK
 from .web_common import _dir_bucket_stats, _list_asset_files, _load_saved_history, _safe_asset_name, _safe_id
 from .whisper_service import is_whisper_available, whisper_info
-from .youtube_service import clear_cache, get_cache_stats, get_ffmpeg_info
+from .youtube_service import clear_cache, get_cache_stats, get_ffmpeg_exe, get_ffmpeg_info
 
 router = APIRouter()
 
@@ -67,6 +68,7 @@ def health() -> dict:
         "satisfying_modes": SATISFYING_MODES,
         "music_files": _list_asset_files(paths.MUSIC_DIR, ALLOWED_MUSIC_EXTS),
         "watermark_files": _list_asset_files(paths.WATERMARK_DIR, ALLOWED_WM_EXTS),
+        "ad_files": _list_asset_files(paths.ADS_DIR, ALLOWED_VIDEO_EXTS),
     }
 
 
@@ -196,12 +198,13 @@ def api_delete_cookies() -> dict:
     return {"has_cookies_file": False}
 
 
-# ===== Studio Assets (Music & Watermarks) =====
+# ===== Studio Assets (Music, Watermarks & Ads) =====
 @router.get("/api/assets")
 def api_list_assets() -> dict:
     return {
         "music": _list_asset_files(paths.MUSIC_DIR, ALLOWED_MUSIC_EXTS),
         "watermarks": _list_asset_files(paths.WATERMARK_DIR, ALLOWED_WM_EXTS),
+        "ads": _list_asset_files(paths.ADS_DIR, ALLOWED_VIDEO_EXTS),
     }
 
 
@@ -251,4 +254,55 @@ def api_get_watermark(filename: str) -> FileResponse:
     target = paths.WATERMARK_DIR / safe
     if not target.exists():
         raise HTTPException(status_code=404, detail="Логотип не найден.")
+    return FileResponse(target)
+
+
+@router.post("/api/assets/ad")
+async def api_upload_ad(file: UploadFile = File(...)) -> dict:
+    safe_name = _safe_asset_name(file.filename or "ad.mp4")
+    if Path(safe_name).suffix.lower() not in ALLOWED_VIDEO_EXTS:
+        raise HTTPException(status_code=400, detail="Рекламный ролик: MP4, MKV, MOV, WEBM, AVI или M4V.")
+    dest = paths.ADS_DIR / safe_name
+    tmp = paths.ADS_DIR / f".upload_{safe_name}"
+    try:
+        with tmp.open("wb") as out:
+            shutil.copyfileobj(file.file, out)
+        info = probe_media(get_ffmpeg_exe(), tmp)
+        if not info.has_video or info.width <= 0 or info.height <= 0:
+            raise HTTPException(status_code=400, detail="В файле нет видео — рекламу нужно загрузить видеороликом.")
+        if info.duration < AD_MIN_SECONDS:
+            raise HTTPException(status_code=400, detail="Рекламный ролик короче секунды.")
+        os.replace(tmp, dest)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    note = None
+    if info.duration > AD_MAX_SECONDS:
+        note = f"Ролик длиннее {int(AD_MAX_SECONDS)} с — в Shorts войдут первые {int(AD_MAX_SECONDS)} с."
+    return {
+        "filename": safe_name,
+        "duration": round(info.duration, 2),
+        "width": info.width,
+        "height": info.height,
+        "has_audio": info.has_audio,
+        "note": note,
+        "ads": _list_asset_files(paths.ADS_DIR, ALLOWED_VIDEO_EXTS),
+    }
+
+
+@router.delete("/api/assets/ad/{filename}")
+def api_delete_ad(filename: str) -> dict:
+    safe = _safe_asset_name(filename)
+    target = paths.ADS_DIR / safe
+    if target.exists():
+        target.unlink()
+    return {"deleted": True, "ads": _list_asset_files(paths.ADS_DIR, ALLOWED_VIDEO_EXTS)}
+
+
+@router.get("/api/assets/ads/{filename}")
+def api_get_ad(filename: str) -> FileResponse:
+    safe = _safe_asset_name(filename)
+    target = paths.ADS_DIR / safe
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Рекламный ролик не найден.")
     return FileResponse(target)

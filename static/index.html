@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ClipPulse — Автопилот Shorts из YouTube и видео</title>
-  <link rel="stylesheet" href="/styles.css?v=2.11" />
+  <link rel="stylesheet" href="/styles.css?v=2.12" />
 </head>
 <body>
   <div class="bg-glow bg-glow-1"></div>
@@ -201,6 +201,16 @@
                 <option value="local">Локально (без ИИ)</option>
               </select>
             </label>
+
+            <div class="inline-select ad-picker" id="adPicker" title="Свой рекламный ролик. Программа сама выберет лучший момент: остановит видео и покажет рекламу поверх 30% кадра">
+              <span>📢 Реклама</span>
+              <select id="adFileSelect">
+                <option value="">Без рекламы</option>
+              </select>
+              <input id="adUploadInput" type="file" accept=".mp4,.mov,.mkv,.webm,.avi,.m4v,video/*" class="hidden" />
+              <button id="uploadAdBtn" type="button" class="mini-btn" title="Загрузить рекламный ролик (видео)">+</button>
+              <button id="deleteAdBtn" type="button" class="mini-btn danger hidden" title="Удалить выбранный рекламный ролик">×</button>
+            </div>
 
             <button id="analyzeBtn" type="submit" class="btn btn-primary btn-auto-go">
               <span class="btn-label">✨ Сделать 3 готовых Shorts</span>
@@ -902,7 +912,7 @@
                     </label>
                   </div>
                   <label class="uniq-check">
-                    <input type="checkbox" id="loudnormCheck" />
+                    <input type="checkbox" id="loudnormCheck" checked />
                     <span>Выровнять громкость (-14 LUFS для Shorts)</span>
                   </label>
                 </div>
@@ -1160,6 +1170,6 @@
   </div>
 
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
-  <script src="/app.js?v=2.11"></script>
+  <script src="/app.js?v=2.12"></script>
 </body>
 </html>

@@ -59,7 +59,7 @@ def _list_asset_files(directory: Path, exts: set[str]) -> list[str]:
     if not directory.exists():
         return []
     return sorted(
-        [p.name for p in directory.iterdir() if p.is_file() and p.suffix.lower() in exts],
+        [p.name for p in directory.iterdir() if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in exts],
         key=lambda s: s.lower(),
     )
 

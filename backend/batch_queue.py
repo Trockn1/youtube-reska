@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException
 
 from . import paths
+from .errors import explain_error
 from .analyzer import analyze_video
 from .cancel_registry import CANCEL_REGISTRY
 from .deep_analysis import _prepare_deep_analysis
@@ -162,6 +163,7 @@ def _run_batch_queue(queue_id: str, req: BatchQueueRequest) -> None:
                         watermark_position=req.watermark_position,
                         watermark_opacity=req.watermark_opacity,
                         watermark_scale=req.watermark_scale,
+                        ad_file=req.ad_file,
                         encoder_mode=req.encoder_mode,
                         partial_download=req.partial_download,
                         cookies_browser=req.cookies_browser,
@@ -214,7 +216,7 @@ def _run_batch_queue(queue_id: str, req: BatchQueueRequest) -> None:
         except Exception as exc:
             with QUEUE_LOCK:
                 item.status = "error"
-                item.error = str(exc)
+                item.error = explain_error(exc)
                 item.stage = "Ошибка обработки ссылки"
         finally:
             with QUEUE_LOCK:

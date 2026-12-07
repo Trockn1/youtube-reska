@@ -1,6 +1,6 @@
 fastapi>=0.115.0
 uvicorn[standard]>=0.32.0
-yt-dlp>=2025.1.0
+yt-dlp[default,deno]>=2026.10.21  # + YouTube challenge solver (yt-dlp-ejs) and the Deno JS runtime it needs
 imageio-ffmpeg>=0.6.0
 httpx>=0.28.0
 pydantic>=2.10.0

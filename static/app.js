@@ -36,13 +36,14 @@
     removeSilence: false,
     silenceThresholdDb: -32.0,
     minSilenceSec: 0.55,
-    loudnorm: false,
+    loudnorm: true,
     musicFile: "",
     musicVolumeDb: -22,
     musicDucking: true,
     watermarkFile: "",
     watermarkPosition: "top_right",
     watermarkOpacity: 0.75,
+    adFile: "",
     encoderMode: "auto",
     detectedEncoder: "libx264",
     partialDownload: true,
@@ -396,6 +397,11 @@
     watermarkPosGroup: $("watermarkPosGroup"),
     wmOpacityReadout: $("wmOpacityReadout"),
     wmOpacitySlider: $("wmOpacitySlider"),
+    adPicker: $("adPicker"),
+    adFileSelect: $("adFileSelect"),
+    adUploadInput: $("adUploadInput"),
+    uploadAdBtn: $("uploadAdBtn"),
+    deleteAdBtn: $("deleteAdBtn"),
     partialDownloadCheck: $("partialDownloadCheck"),
     audioCrossfadeCheck: $("audioCrossfadeCheck"),
     gpuAutoCheck: $("gpuAutoCheck"),
@@ -612,9 +618,12 @@
     return (localStorage.getItem(STORAGE_PROXY) || "").trim();
   }
 
+  const PREFS_VERSION = 2;
+
   function saveStudioPrefs() {
     try {
       const prefs = {
+        prefsVersion: PREFS_VERSION,
         aspectRatio: state.aspectRatio,
         cropMode: state.cropMode,
         burnSubtitles: state.burnSubtitles,
@@ -637,6 +646,7 @@
         watermarkFile: state.watermarkFile,
         watermarkPosition: state.watermarkPosition,
         watermarkOpacity: state.watermarkOpacity,
+        adFile: state.adFile,
         encoderMode: state.encoderMode,
         partialDownload: state.partialDownload,
         audioCrossfade: state.audioCrossfade,
@@ -675,13 +685,15 @@
       if (typeof p.removeSilence === "boolean") state.removeSilence = p.removeSilence;
       if (typeof p.silenceThresholdDb === "number") state.silenceThresholdDb = p.silenceThresholdDb;
       if (typeof p.minSilenceSec === "number") state.minSilenceSec = p.minSilenceSec;
-      if (typeof p.loudnorm === "boolean") state.loudnorm = p.loudnorm;
+      // v2: loudness normalisation became the default; an older saved "off" was the old default, not a choice
+      if (typeof p.loudnorm === "boolean" && (p.prefsVersion || 1) >= 2) state.loudnorm = p.loudnorm;
       if (typeof p.musicFile === "string") state.musicFile = p.musicFile;
       if (typeof p.musicVolumeDb === "number") state.musicVolumeDb = p.musicVolumeDb;
       if (typeof p.musicDucking === "boolean") state.musicDucking = p.musicDucking;
       if (typeof p.watermarkFile === "string") state.watermarkFile = p.watermarkFile;
       if (p.watermarkPosition) state.watermarkPosition = p.watermarkPosition;
       if (typeof p.watermarkOpacity === "number") state.watermarkOpacity = p.watermarkOpacity;
+      if (typeof p.adFile === "string") state.adFile = p.adFile;
       if (p.encoderMode) state.encoderMode = p.encoderMode;
       if (typeof p.partialDownload === "boolean") state.partialDownload = p.partialDownload;
       if (typeof p.audioCrossfade === "boolean") state.audioCrossfade = p.audioCrossfade;
@@ -3046,6 +3058,101 @@
     saveStudioPrefs();
   });
 
+  // ===== Ad break (own promo clip, placed by the engine) =====
+  function syncAdPicker() {
+    const on = Boolean(els.adFileSelect.value);
+    els.deleteAdBtn.classList.toggle("hidden", !on);
+    els.adPicker.classList.toggle("has-ad", on);
+    els.adPicker.title = on
+      ? `Реклама «${els.adFileSelect.value}»: программа сама найдёт лучший момент, остановит видео и покажет ролик поверх 30% кадра`
+      : "Свой рекламный ролик. Программа сама выберет лучший момент: остановит видео и покажет рекламу поверх 30% кадра";
+  }
+
+  function populateAdSelect(files = []) {
+    const prev = els.adFileSelect.value || state.adFile;
+    els.adFileSelect.innerHTML = '<option value="">Без рекламы</option>';
+    files.forEach((f) => {
+      const opt = document.createElement("option");
+      opt.value = f;
+      opt.textContent = f;
+      els.adFileSelect.appendChild(opt);
+    });
+    if (files.includes(prev)) {
+      els.adFileSelect.value = prev;
+      state.adFile = prev;
+    } else {
+      state.adFile = "";
+    }
+    syncAdPicker();
+  }
+
+  els.uploadAdBtn.addEventListener("click", () => els.adUploadInput.click());
+  els.adUploadInput.addEventListener("change", async () => {
+    const file = els.adUploadInput.files?.[0];
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    els.uploadAdBtn.disabled = true;
+    els.uploadAdBtn.textContent = "…";
+    try {
+      const resp = await fetch("/api/assets/ad", { method: "POST", body: fd });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || "Не удалось загрузить рекламный ролик.");
+      populateAdSelect(data.ads || []);
+      els.adFileSelect.value = data.filename;
+      state.adFile = data.filename;
+      syncAdPicker();
+      saveStudioPrefs();
+      const secs = typeof data.duration === "number" ? ` (${data.duration.toFixed(1)} с)` : "";
+      showToast(data.note || `Реклама «${data.filename}»${secs} будет вставлена в каждый ролик`, data.note ? "warn" : "ok");
+    } catch (err) {
+      showToast(err.message || "Не удалось загрузить рекламный ролик.", "error");
+    } finally {
+      els.uploadAdBtn.disabled = false;
+      els.uploadAdBtn.textContent = "+";
+      els.adUploadInput.value = "";
+    }
+  });
+
+  els.adFileSelect.addEventListener("change", () => {
+    state.adFile = els.adFileSelect.value;
+    syncAdPicker();
+    saveStudioPrefs();
+  });
+
+  els.deleteAdBtn.addEventListener("click", async () => {
+    const name = els.adFileSelect.value;
+    if (!name || !confirm(`Удалить рекламный ролик «${name}»?`)) return;
+    const resp = await fetch(`/api/assets/ad/${encodeURIComponent(name)}`, { method: "DELETE" });
+    if (resp.ok) {
+      const data = await resp.json();
+      state.adFile = "";
+      els.adFileSelect.value = "";
+      populateAdSelect(data.ads || []);
+      saveStudioPrefs();
+    }
+  });
+
+  function adMetaText(item) {
+    if (!item) return "";
+    if (typeof item.ad_at === "number") {
+      const d = typeof item.ad_duration === "number" ? `, ${item.ad_duration.toFixed(1)} с` : "";
+      return `📢 реклама на ${item.ad_at.toFixed(1)} с${d}`;
+    }
+    if (item.ad_note) return `⚠️ без рекламы: ${item.ad_note}`;
+    return "";
+  }
+
+  function appendAdMeta(parent, item) {
+    const txt = adMetaText(item);
+    if (!txt) return;
+    const row = document.createElement("div");
+    row.className = `history-meta ad-meta${typeof item.ad_at === "number" ? "" : " warn"}`;
+    row.textContent = txt;
+    if (typeof item.ad_at === "number" && item.ad_note) row.title = `Почему здесь: ${item.ad_note}`;
+    parent.appendChild(row);
+  }
+
   function syncUniqUI() {
     const u = state.uniq;
     els.uniqPresetGroup.querySelectorAll(".chip-btn").forEach((b) => {
@@ -3233,6 +3340,7 @@
           music_volume_db: state.musicVolumeDb,
           music_ducking: state.musicDucking,
           watermark_file: state.watermarkFile || null,
+          ad_file: state.adFile || null,
           watermark_position: state.watermarkPosition,
           watermark_opacity: state.watermarkOpacity,
           encoder_mode: state.encoderMode,
@@ -3302,6 +3410,7 @@
           music_volume_db: state.musicVolumeDb,
           music_ducking: state.musicDucking,
           watermark_file: state.watermarkFile || null,
+          ad_file: state.adFile || null,
           watermark_position: state.watermarkPosition,
           watermark_opacity: state.watermarkOpacity,
           encoder_mode: state.encoderMode,
@@ -3582,6 +3691,7 @@
           music_volume_db: state.musicVolumeDb,
           music_ducking: state.musicDucking,
           watermark_file: state.watermarkFile || null,
+          ad_file: state.adFile || null,
           watermark_position: state.watermarkPosition,
           watermark_opacity: state.watermarkOpacity,
           encoder_mode: state.encoderMode,
@@ -3731,7 +3841,9 @@
     const subLabel = job.burn_subtitles ? "• субтитры" : "";
     const satLabel = job.satisfying_mode ? `• 🎮 ${SAT_MODE_INFO[job.satisfying_mode]?.short || job.satisfying_mode}` : "";
     const uniqLabel = job.uniqualized ? "• уникализация" : "";
-    els.outputMeta.textContent = `${job.aspect_ratio} • ${durLabel} ${subLabel} ${satLabel} ${uniqLabel}`.replace(/\s+/g, " ").trim();
+    const adLabel = adMetaText(job) ? `• ${adMetaText(job)}` : "";
+    els.outputMeta.textContent = `${job.aspect_ratio} • ${durLabel} ${subLabel} ${satLabel} ${uniqLabel} ${adLabel}`.replace(/\s+/g, " ").trim();
+    els.outputMeta.title = typeof job.ad_at === "number" && job.ad_note ? `Реклама: ${job.ad_note}` : "";
 
     if (job.viral_metrics) {
       const vm = job.viral_metrics;
@@ -3899,6 +4011,7 @@
         item.burn_subtitles ? "субтитры" : "",
         item.satisfying_mode ? `🎮 ${SAT_MODE_INFO[item.satisfying_mode]?.short || item.satisfying_mode}` : "",
         item.uniqualized ? "уникализация" : "",
+        adMetaText(item),
       ].filter(Boolean).join(" • ");
       meta.textContent = `${item.aspect_ratio} • ${durTxt}${extra ? " • " + extra : ""}`;
 
@@ -4135,6 +4248,7 @@
       watermarkFile: state.watermarkFile,
       watermarkPosition: state.watermarkPosition,
       watermarkOpacity: state.watermarkOpacity,
+      adFile: state.adFile,
       nichePreset: els.nichePreset.value || "general",
       customPrompt: els.customPromptInput.value || "",
       targetDuration: els.targetDuration.value || "55",
@@ -4166,6 +4280,7 @@
     if (typeof s.watermarkFile === "string") state.watermarkFile = s.watermarkFile;
     if (s.watermarkPosition) state.watermarkPosition = s.watermarkPosition;
     if (typeof s.watermarkOpacity === "number") state.watermarkOpacity = s.watermarkOpacity;
+    if (typeof s.adFile === "string") state.adFile = s.adFile;
     if (s.uniq && typeof s.uniq === "object") state.uniq = { ...state.uniq, ...s.uniq };
 
     if (s.nichePreset) {
@@ -4205,6 +4320,10 @@
       els.watermarkFileSelect.value = state.watermarkFile;
       els.watermarkControlsRow.classList.toggle("hidden", !state.watermarkFile);
       els.deleteWatermarkBtn.classList.toggle("hidden", !state.watermarkFile);
+    }
+    if ([...els.adFileSelect.options].some((o) => o.value === state.adFile)) {
+      els.adFileSelect.value = state.adFile;
+      syncAdPicker();
     }
     els.watermarkPosGroup.querySelectorAll(".chip-btn").forEach((b) => b.classList.toggle("active", b.dataset.pos === state.watermarkPosition));
     const wmPct = Math.round(state.watermarkOpacity * 100);
@@ -4342,6 +4461,7 @@
           music_volume_db: state.musicVolumeDb,
           music_ducking: state.musicDucking,
           watermark_file: state.watermarkFile || null,
+          ad_file: state.adFile || null,
           watermark_position: state.watermarkPosition,
           watermark_opacity: state.watermarkOpacity,
           encoder_mode: state.encoderMode,
@@ -4602,6 +4722,7 @@
         if (getSavedLocalLlmModel()) fd.append("local_llm_model", getSavedLocalLlmModel());
         if (state.musicFile) fd.append("music_file", state.musicFile);
         if (state.watermarkFile) fd.append("watermark_file", state.watermarkFile);
+        if (state.adFile) fd.append("ad_file", state.adFile);
         resp = await fetch("/api/autopilot/upload", { method: "POST", body: fd });
       } else {
         resp = await fetch("/api/autopilot", {
@@ -4623,6 +4744,7 @@
             proxy_url: getSavedProxy() || null,
             music_file: state.musicFile || null,
             watermark_file: state.watermarkFile || null,
+            ad_file: state.adFile || null,
           }),
         });
       }
@@ -4841,6 +4963,7 @@
         durMeta.className = "history-meta";
         durMeta.textContent = `9:16 • ${it.duration ? it.duration.toFixed(1) + " сек" : ""} • готов к публикации`;
         body.appendChild(durMeta);
+        appendAdMeta(body, it);
 
         const actions = document.createElement("div");
         actions.className = "auto-card-actions";
@@ -5017,6 +5140,7 @@
           els.cacheStatusText.textContent = `🗑 Кэш: ${Math.round(data.cache.total_mb)} МБ`;
         }
         populateAssetSelects(data.music_files || [], data.watermark_files || []);
+        populateAdSelect(data.ad_files || []);
         refreshAiStatusPill();
       }
     } catch (_) {}

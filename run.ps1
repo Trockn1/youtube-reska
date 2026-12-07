@@ -52,7 +52,7 @@ if ($existing) {
     }
 }
 
-$uvicornArgs = @("-m", "uvicorn", "backend.main:app", "--host", $HostAddr, "--port", "$Port")
+$uvicornArgs = @("-m", "uvicorn", "backend.main:app", "--host", $HostAddr, "--port", "$Port", "--timeout-graceful-shutdown", "3")
 if ($Reload) {
     $uvicornArgs += "--reload"
 }

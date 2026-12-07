@@ -300,6 +300,32 @@ body {
   color: #f3f5f9;
 }
 
+.ad-picker {
+  padding-right: 8px;
+}
+
+.ad-picker select {
+  max-width: 190px;
+  text-overflow: ellipsis;
+}
+
+.ad-picker.has-ad {
+  border-color: rgba(250, 204, 21, 0.55);
+  color: #fde68a;
+}
+
+.ad-picker .mini-btn {
+  flex-shrink: 0;
+}
+
+.ad-meta {
+  color: #fde68a;
+}
+
+.ad-meta.warn {
+  color: #fca5a5;
+}
+
 /* Buttons */
 .btn {
   display: inline-flex;
@@ -3666,6 +3692,16 @@ body {
 .toast-item.toast-info {
   border-color: rgba(124, 92, 255, 0.5);
   color: #e2e8f0;
+}
+
+.toast-item.toast-warn {
+  border-color: rgba(250, 204, 21, 0.55);
+  color: #fef3c7;
+}
+
+.toast-item.toast-error {
+  border-color: rgba(239, 68, 68, 0.6);
+  color: #fee2e2;
 }
 
 .toast-item.visible {

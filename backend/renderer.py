@@ -23,11 +23,24 @@ from .reframe_service import (
 from .satisfying_bg import generate_satisfying_media, resolve_satisfying_mode
 from .sfx_service import generate_transition_sfx_wav
 from .silence_service import apply_silence_removal
-from .youtube_service import get_ffmpeg_exe
+from .youtube_service import filter_script_args, get_ffmpeg_exe
 
 
 _ENCODER_LOCK = threading.Lock()
 _DETECTED_ENCODER: Optional[tuple[str, list[str]]] = None
+
+# Shorts are uploaded once and re-encoded by YouTube/TikTok: give them a clean master.
+# Constant-quality VBR (no 2 Mbit/s default cap), High profile, adaptive quantisation for flat skies and faces.
+NVENC_HQ_ARGS = [
+    "-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "20", "-b:v", "0",
+    "-maxrate", "24M", "-bufsize", "48M", "-profile:v", "high", "-spatial-aq", "1", "-temporal-aq", "1",
+    "-rc-lookahead", "20", "-pix_fmt", "yuv420p",
+]
+# Explicit BT.709 so players and YouTube do not guess the colours (untagged video can look washed out)
+COLOR_TAGS = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+SETPARAMS_BT709 = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+X264_ARGS = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-profile:v", "high", "-pix_fmt", "yuv420p",
+             *COLOR_TAGS]
 
 
 def detect_best_video_encoder(ffmpeg_exe: Optional[str] = None) -> tuple[str, list[str]]:
@@ -42,6 +55,7 @@ def detect_best_video_encoder(ffmpeg_exe: Optional[str] = None) -> tuple[str, li
 
         exe = ffmpeg_exe or get_ffmpeg_exe()
         candidates: list[tuple[str, list[str]]] = [
+            ("h264_nvenc", [*NVENC_HQ_ARGS]),
             ("h264_nvenc", ["-c:v", "h264_nvenc", "-preset", "p3", "-cq", "21", "-pix_fmt", "yuv420p"]),
             ("h264_qsv", ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23", "-pix_fmt", "yuv420p"]),
             (
@@ -78,21 +92,18 @@ def detect_best_video_encoder(ffmpeg_exe: Optional[str] = None) -> tuple[str, li
                     timeout=8,
                 )
                 if proc.returncode == 0:
-                    _DETECTED_ENCODER = (name, enc_args)
+                    _DETECTED_ENCODER = (name, [*enc_args, *COLOR_TAGS])
                     return _DETECTED_ENCODER
             except Exception:
                 continue
 
-        _DETECTED_ENCODER = (
-            "libx264",
-            ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p"],
-        )
+        _DETECTED_ENCODER = ("libx264", [*X264_ARGS])
         return _DETECTED_ENCODER
 
 
 def _resolve_encoder_args(ffmpeg_exe: str, encoder_mode: str = "auto") -> tuple[str, list[str]]:
     if encoder_mode == "cpu":
-        return "libx264", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p"]
+        return "libx264", [*X264_ARGS]
     return detect_best_video_encoder(ffmpeg_exe)
 
 
@@ -142,6 +153,22 @@ def generate_srt_text(
     speed: float = 1.0,
 ) -> str:
     """Export standard SRT subtitle text synced to the selected clips and playback speed."""
+    return format_srt(subtitle_rows(clips, transcript, speed))
+
+
+def format_srt(rows: list[tuple[float, float, str]]) -> str:
+    blocks: list[str] = []
+    for idx, (s, e, txt) in enumerate(sorted(rows, key=lambda r: r[0]), start=1):
+        blocks.append(f"{idx}\n{_format_srt_time(s)} --> {_format_srt_time(e)}\n{txt}\n")
+    return "\n".join(blocks)
+
+
+def subtitle_rows(
+    clips: list[RenderClipInput],
+    transcript: list[TranscriptCue],
+    speed: float = 1.0,
+) -> list[tuple[float, float, str]]:
+    """Spoken lines on the finished Short's own timeline: (start, end, text), sorted."""
     speed = max(0.9, min(1.25, float(speed or 1.0)))
     rows: list[tuple[float, float, str]] = []
     offset = 0.0
@@ -175,10 +202,25 @@ def generate_srt_text(
         offset += c_dur
 
     rows.sort(key=lambda r: r[0])
-    blocks: list[str] = []
-    for idx, (s, e, txt) in enumerate(rows, start=1):
-        blocks.append(f"{idx}\n{_format_srt_time(s)} --> {_format_srt_time(e)}\n{txt}\n")
-    return "\n".join(blocks)
+    return _readable_rows(rows)
+
+
+def _readable_rows(rows: list[tuple[float, float, str]], min_show: float = 0.8) -> list[tuple[float, float, str]]:
+    """Cues never overlap, and a short cue ("Да!", "Bang.") stays up long enough to read when there is room."""
+    out: list[tuple[float, float, str]] = []
+    for i, (s, e, t) in enumerate(rows):
+        nxt = rows[i + 1][0] if i + 1 < len(rows) else None
+        limit = (nxt - 0.02) if nxt is not None else float("inf")
+        e = min(e, limit)
+        if e - s < min_show:
+            e = max(e, min(s + min_show, limit))
+        # Still a flash (a segment boundary cut a phrase: "...трек Big" | "Bang.") -> join it to the line before
+        if e - s < 0.5 and out and s - out[-1][1] < 0.15 and len(out[-1][2]) + len(t) < 90:
+            ps, _, pt = out.pop()
+            out.append((ps, max(e, s + 0.15), f"{pt} {t}"))
+            continue
+        out.append((s, max(e, s + 0.15), t))
+    return out
 
 
 def _escape_ass_text(text: str) -> str:
@@ -208,22 +250,35 @@ def _sanitize_font_name(font: str) -> str:
     return cleaned[:40]
 
 
+_SENTENCE_END_RE = re.compile(r"[.!?…]+[\"'»)]*$")
+
+
 def _split_words_into_chunks(
     timed_words: list[tuple[float, float, str]],
     max_words: int = 3,
     max_chars: int = 20,
+    pause_break: float = 0.55,
 ) -> list[list[tuple[float, float, str]]]:
-    """Group words into crisp 1-line/2-line subtitle chunks respecting both word count AND char width."""
+    """
+    Group words into crisp 1-line subtitle chunks: word count, char width, and never across a sentence end or a
+    pause (otherwise "...закончил. Потом" sits on screen as one caption, or a caption hangs through silence).
+    """
     if not timed_words:
         return []
     chunks: list[list[tuple[float, float, str]]] = []
     cur: list[tuple[float, float, str]] = []
     cur_len = 0
+    natural_breaks: set[int] = set()  # chunk indexes that end at a sentence end or a pause
 
     for item in timed_words:
         w_len = len(item[2])
         next_len = cur_len + (1 if cur else 0) + w_len
-        if cur and (len(cur) >= max_words or next_len > max_chars):
+        natural = bool(cur) and (
+            _SENTENCE_END_RE.search(cur[-1][2]) is not None or item[0] - cur[-1][1] > pause_break
+        )
+        if cur and (natural or len(cur) >= max_words or next_len > max_chars):
+            if natural:
+                natural_breaks.add(len(chunks))
             chunks.append(cur)
             cur = [item]
             cur_len = w_len
@@ -233,13 +288,32 @@ def _split_words_into_chunks(
     if cur:
         chunks.append(cur)
 
-    # Merge lonely 1-word orphan into previous chunk if it fits within char budget
-    if len(chunks) >= 2 and len(chunks[-1]) == 1 and len(chunks[-2]) <= max_words:
+    # Merge lonely 1-word orphan into previous chunk if it fits within char budget (same sentence, no pause)
+    if (len(chunks) >= 2 and len(chunks[-1]) == 1 and len(chunks[-2]) <= max_words
+            and (len(chunks) - 2) not in natural_breaks):
         combined_len = sum(len(x[2]) for x in chunks[-2]) + len(chunks[-2]) + len(chunks[-1][0][2])
         if combined_len <= max_chars + 4:
             chunks[-2].extend(chunks[-1])
             chunks.pop()
     return chunks
+
+
+def _hold_chunks_on_screen(
+    chunk_events: list[list[tuple[float, float, str]]],
+    linger: float = 0.35,
+    min_show: float = 0.7,
+) -> None:
+    """
+    A caption stays a moment after its last word (and at least `min_show` in total) so short phrases are
+    readable, but never runs into the next caption.
+    """
+    for i, ch in enumerate(chunk_events):
+        if not ch:
+            continue
+        limit = chunk_events[i + 1][0][0] - 0.02 if i + 1 < len(chunk_events) and chunk_events[i + 1] else float("inf")
+        ls, le, lw = ch[-1]
+        want = max(le + linger, ch[0][0] + min_show)
+        ch[-1] = (ls, max(le, min(want, limit)), lw)
 
 
 def _estimate_word_timings(text: str, start: float, end: float) -> list[tuple[float, float, str]]:
@@ -437,9 +511,9 @@ def _build_word_highlight_dialogues(
                 f"{{\\fnSegoe UI Emoji\\c{emo_col}&{emo_pop}}}{emo_char}{{\\fn{font_name}\\c&H00FFFFFF&\\fscx100\\fscy100}}"
             )
 
+        # Inside a chunk the line stays up until the next word (no flicker between words)
         next_start = chunk[active_idx + 1][0] if active_idx + 1 < len(chunk) else we
-        seg_end = max(we, next_start) if (next_start - we) < 0.25 else we
-        rows.append((ws, seg_end, " ".join(styled_parts)))
+        rows.append((ws, max(we, next_start), " ".join(styled_parts)))
 
     return rows
 
@@ -487,14 +561,21 @@ def generate_ass_overlay(
             if c_dur <= 0:
                 continue
 
+            # One word stream per clip: captions break at sentence ends and pauses, not at the arbitrary
+            # boundaries of transcript segments ("...трек Big" | "Bang." would flash for 0.2 s)
+            clip_words: list[tuple[float, float, str]] = []
             for cue in transcript:
                 if cue.end <= c_start or cue.start >= c_end:
                     continue
-                timed_words = _extract_cue_timed_words(cue, c_start, c_end, offset, speed)
-                if not timed_words:
+                clip_words.extend(_extract_cue_timed_words(cue, c_start, c_end, offset, speed))
+            clip_words.sort(key=lambda w: w[0])
+            stream: list[tuple[float, float, str]] = []
+            for w in clip_words:
+                if stream and w[0] < stream[-1][1] - 0.15:  # overlapping cues repeat words
                     continue
-                for ch in _split_words_into_chunks(timed_words, max_words=max_words, max_chars=max_chars):
-                    chunk_events.append(ch)
+                stream.append(w)
+            for ch in _split_words_into_chunks(stream, max_words=max_words, max_chars=max_chars):
+                chunk_events.append(ch)
 
             offset += c_dur
 
@@ -509,6 +590,7 @@ def generate_ass_overlay(
         if cur_ch[-1][1] > next_start - 0.01:
             clamped_end = max(cur_ch[-1][0] + 0.05, next_start - 0.01)
             cur_ch[-1] = (cur_ch[-1][0], clamped_end, cur_ch[-1][2])
+    _hold_chunks_on_screen(chunk_events)
 
     if aspect_ratio == "9:16":
         play_x, play_y = 1080, 1920
@@ -972,6 +1054,7 @@ def render_short_video(
             )
             if meta_out is not None:
                 meta_out["satisfying_mode_used"] = resolved_sat_mode
+                meta_out["split_top_h"] = top_h  # the video panel; the animation is below it
 
         if use_sfx:
             cut_times: list[float] = []
@@ -1189,7 +1272,7 @@ def render_short_video(
                     a_ops.append(f"atempo={combined_tempo:.4f}")
                     a_ops.append("highpass=f=75")
                     a_ops.append("equalizer=f=3200:t=q:w=1.2:g=2.2")
-                    a_ops.append("alimiter=limit=0.95")
+                    a_ops.append("alimiter=limit=0.95:level=disabled")  # auto-level would push peaks back to 0 dBFS
                 elif abs(speed - 1.0) > 0.005:
                     a_ops.append(f"atempo={speed:.4f}")
 
@@ -1304,6 +1387,10 @@ def render_short_video(
         if loudnorm and has_audio:
             filter_parts.append(f"[{cur_a}]loudnorm=I=-14:TP=-1.5:LRA=11[norma]")
             cur_a = "norma"
+        elif has_audio:
+            # Mixing music/SFX can push peaks over 0 dBFS -> audible crackle after AAC; keep them at about -1 dBFS
+            filter_parts.append(f"[{cur_a}]alimiter=limit=0.89:level=disabled[lima]")
+            cur_a = "lima"
 
         # 5) Channel Watermark / Logo (PNG) overlay
         if wm_idx is not None:
@@ -1322,19 +1409,15 @@ def render_short_video(
             filter_parts.append(f"[{cur_v}]ass='{esc_ass}'[subv]")
             cur_v = "subv"
 
+        # Tag the picture as BT.709 (FFmpeg 7+ takes colour info from the frames, not from encoder options)
+        filter_parts.append(f"[{cur_v}]{SETPARAMS_BT709}[vtag]")
+        cur_v = "vtag"
         filter_complex = ";".join(filter_parts)
         filter_script_path = output_path.with_suffix(".ffscript")
         filter_script_path.write_text(filter_complex, encoding="utf-8")
 
         base_cmd = list(cmd)
-        base_cmd.extend(
-            [
-                "-filter_complex_script",
-                str(filter_script_path),
-                "-map",
-                f"[{cur_v}]",
-            ]
-        )
+        base_cmd.extend([*filter_script_args(ffmpeg_exe, filter_script_path), "-map", f"[{cur_v}]"])
         if has_audio:
             base_cmd.extend(["-map", f"[{cur_a}]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"])
         else:

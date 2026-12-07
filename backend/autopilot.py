@@ -12,6 +12,7 @@ from typing import Optional
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 
 from . import paths
+from .errors import explain_error
 from .analyzer import _build_hook_short_title, analyze_video, compute_local_viral_metrics
 from .cancel_registry import CANCEL_REGISTRY, JobCancelledError
 from .deep_analysis import _display_heatmap, _prepare_deep_analysis
@@ -187,6 +188,9 @@ def _sync_autopilot_run(run: AutopilotRun) -> None:
                 it.srt_url = rj.srt_url
                 it.download_filename = rj.download_filename
                 it.duration = rj.duration
+                it.ad_at = rj.ad_at
+                it.ad_duration = rj.ad_duration
+                it.ad_note = rj.ad_note
                 it.error = rj.error
                 it.can_rebuild = rj.can_rebuild
                 if rj.viral_metrics is not None:
@@ -455,6 +459,7 @@ def _run_autopilot_pipeline(
                 loudnorm=pkg["loudnorm"],
                 music_file=req.music_file or None,
                 watermark_file=req.watermark_file or None,
+                ad_file=req.ad_file or None,
                 encoder_mode="auto",
                 partial_download=True,
                 cookies_browser=req.cookies_browser,
@@ -505,7 +510,7 @@ def _run_autopilot_pipeline(
         _set_run(status="cancelled", progress=100, stage="Отменено пользователем.")
         CANCEL_REGISTRY.cleanup(run_id)
     except Exception as exc:
-        _set_run(status="error", progress=100, stage="Ошибка автопилота", error=str(exc))
+        _set_run(status="error", progress=100, stage="Ошибка автопилота", error=explain_error(exc))
         with AUTOPILOT_LOCK:
             failed_run = AUTOPILOT_RUNS.get(run_id)
             if failed_run is not None:
@@ -548,6 +553,7 @@ async def api_start_autopilot_upload(
     local_llm_model: Optional[str] = Form(default=None),
     music_file: Optional[str] = Form(default=None),
     watermark_file: Optional[str] = Form(default=None),
+    ad_file: Optional[str] = Form(default=None),
 ) -> AutopilotRun:
     _prune_old_uploads(max_age_hours=24.0)
     orig_name = Path(file.filename or "local_video.mp4")
@@ -576,6 +582,7 @@ async def api_start_autopilot_upload(
         local_llm_model=local_llm_model,
         music_file=music_file,
         watermark_file=watermark_file,
+        ad_file=ad_file or None,
     )
     run_id = f"auto_{uuid.uuid4().hex[:8]}"
     run = AutopilotRun(

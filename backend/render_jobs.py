@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse, Response
 
 from . import paths
+from .errors import explain_error
 from .analyzer import compute_local_viral_metrics
 from .cancel_registry import CANCEL_REGISTRY, JobCancelledError
 from .models import (
@@ -28,7 +29,15 @@ from .models import (
     RenderRequest,
     VideoMeta,
 )
-from .renderer import generate_cover_image, generate_srt_text, render_short_video
+from .ad_insert import insert_ad_break, shift_rows
+from .renderer import (
+    _resolve_encoder_args,
+    format_srt,
+    generate_cover_image,
+    generate_srt_text,
+    render_short_video,
+    subtitle_rows,
+)
 from .state import JOBS, JOBS_LOCK, RENDER_SEMAPHORE
 from .web_common import (
     _build_content_disposition,
@@ -38,7 +47,7 @@ from .web_common import (
     _safe_filename,
     _safe_id,
 )
-from .youtube_service import download_clips_media
+from .youtube_service import download_clips_media, get_ffmpeg_exe
 
 router = APIRouter()
 
@@ -188,15 +197,25 @@ def _run_render_pipeline(
                 subtitle_accent_color=req.subtitle_accent_color,
             )
 
-            srt_url: Optional[str] = None
+            rows: list[tuple[float, float, str]] = []
             if req.transcript:
                 uniq_on = bool(req.uniqualization.enabled and req.uniqualization.preset != "off")
                 eff_speed = float(req.uniqualization.speed) if uniq_on else 1.0
                 synced_clips = meta_out.get("synced_clips") or valid_clips
-                srt_content = generate_srt_text(synced_clips, req.transcript, speed=eff_speed)
-                if srt_content.strip():
-                    (paths.OUTPUT_DIR / f"{job_id}.srt").write_text(srt_content, encoding="utf-8")
-                    srt_url = f"/api/videos/{job_id}.srt"
+                rows = subtitle_rows(synced_clips, req.transcript, speed=eff_speed)
+
+            # The ad goes in after the cover, so the cover is never a frame of the ad
+            ad_fields: dict = {}
+            if req.ad_file:
+                ad_fields, final_dur, rows = _apply_ad_break(
+                    job_id, req, output_path, rows, final_dur, split_top_h=meta_out.get("split_top_h"),
+                )
+
+            srt_url: Optional[str] = None
+            srt_content = format_srt(rows) if rows else ""
+            if srt_content.strip():
+                (paths.OUTPUT_DIR / f"{job_id}.srt").write_text(srt_content, encoding="utf-8")
+                srt_url = f"/api/videos/{job_id}.srt"
 
             # Save quick-rebuild recipe so user can swap physics/title in 1 click directly on any card!
             req_path = paths.OUTPUT_DIR / f"{job_id}.req.json"
@@ -206,11 +225,17 @@ def _run_render_pipeline(
                 pass
 
             filename = _safe_filename(req.short_title or req.video_title, fallback=f"short_{job_id}")
+            if ad_fields.get("ad_at") is not None:
+                done_stage = "Готово! Видео, реклама и обложка собраны."
+            elif ad_fields.get("ad_note"):
+                done_stage = f"Готово, но без рекламы: {ad_fields['ad_note']}"
+            else:
+                done_stage = "Готово! Видео и обложка собраны."
             _update_job(
                 job_id,
                 status="done",
                 progress=100,
-                stage="Готово! Видео и обложка собраны.",
+                stage=done_stage,
                 output_url=f"/api/videos/{job_id}.mp4",
                 cover_url=f"/api/videos/{job_id}_cover.jpg" if cover_res else None,
                 srt_url=srt_url,
@@ -219,6 +244,7 @@ def _run_render_pipeline(
                 encoder_used=meta_out.get("encoder_used"),
                 satisfying_mode=meta_out.get("satisfying_mode_used"),
                 can_rebuild=req_path.exists(),
+                **ad_fields,
             )
             with JOBS_LOCK:
                 job = JOBS[job_id]
@@ -236,10 +262,49 @@ def _run_render_pipeline(
                 job_id,
                 status="error",
                 stage="Ошибка при создании видео",
-                error=str(exc),
+                error=explain_error(exc),
             )
         finally:
             CANCEL_REGISTRY.cleanup(job_id)
+
+
+def _apply_ad_break(
+    job_id: str,
+    req: RenderRequest,
+    output_path: Path,
+    rows: list[tuple[float, float, str]],
+    final_dur: float,
+    split_top_h: Optional[int] = None,
+) -> tuple[dict, float, list[tuple[float, float, str]]]:
+    """
+    Put the user's ad into the finished Short. Returns (job fields, new duration, subtitle lines shifted past
+    the ad). A missing or broken ad never loses the Short: it stays as rendered and the card says why.
+    """
+    try:
+        ad_path = paths.ADS_DIR / _safe_asset_name(req.ad_file or "")
+    except Exception:
+        return {"ad_note": "некорректное имя рекламного ролика"}, final_dur, rows
+    if not ad_path.is_file():
+        return {"ad_note": "рекламный ролик не найден (удалён из списка?)"}, final_dur, rows
+    _update_job(job_id, status="rendering", progress=98, stage="Вставка рекламы в лучший момент...")
+    ffmpeg_exe = get_ffmpeg_exe()
+    enc_name, enc_args = _resolve_encoder_args(ffmpeg_exe, req.encoder_mode)
+    encoders = [(enc_name, enc_args)]
+    if enc_name != "libx264":
+        encoders.append(("libx264", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]))
+    try:
+        br = insert_ad_break(
+            ffmpeg_exe, output_path, ad_path, rows, encoders,
+            subtitle_position=req.subtitle_position, cancel_key=job_id,
+            # Split-screen Short: the ad covers the animation panel, the paused video above stays visible
+            region=(0, int(split_top_h), 1080, 1920 - int(split_top_h)) if split_top_h else None,
+        )
+    except JobCancelledError:
+        raise
+    except Exception as exc:
+        return {"ad_note": f"не удалось вставить рекламу: {str(exc)[:240]}"}, final_dur, rows
+    fields = {"ad_at": br.at, "ad_duration": br.duration, "ad_note": br.reason}
+    return fields, round(final_dur + br.duration, 2), shift_rows(rows, br.at, br.duration)
 
 
 def _prune_finished_store(store: dict, max_items: int = 150) -> None:
@@ -372,6 +437,7 @@ def api_render_batch(req: BatchRenderRequest) -> BatchRenderResponse:
             watermark_position=req.watermark_position,
             watermark_opacity=req.watermark_opacity,
             watermark_scale=req.watermark_scale,
+            ad_file=req.ad_file,
             encoder_mode=req.encoder_mode,
             partial_download=req.partial_download,
             cookies_browser=req.cookies_browser,

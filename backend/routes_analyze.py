@@ -13,6 +13,7 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 
 from . import paths
+from .errors import explain_error
 from .analyzer import analyze_video, score_short_cut
 from .deep_analysis import _display_heatmap, _prepare_deep_analysis, _save_cached_whisper
 from .models import (
@@ -68,7 +69,7 @@ async def api_upload_local_video(
     except Exception as exc:
         if media_path.exists():
             media_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=400, detail=f"Не удалось обработать локальный файл: {exc}") from exc
+        raise HTTPException(status_code=400, detail=f"Не удалось обработать локальный файл: {explain_error(exc)}") from exc
 
     # Deep analysis: audio emotion + visual dynamics, plus automatic Whisper (instant on GPU)
     allow_whisper = whisper_device() == "cuda" or video.duration <= 180.0
@@ -159,7 +160,7 @@ async def api_analyze(req: AnalyzeRequest) -> AnalyzeResponse:
     except Exception as exc:
         raise HTTPException(
             status_code=502,
-            detail=f"Не удалось загрузить данные видео с YouTube: {exc}",
+            detail=f"Не удалось загрузить данные видео с YouTube: {explain_error(exc)}",
         ) from exc
 
     # Deep analysis (audio emotion + Whisper on GPU); bounded so the synchronous request stays snappy
@@ -356,7 +357,7 @@ def _run_transcribe_pipeline(job_id: str, req: TranscribeRequest) -> None:
             job_id,
             status="error",
             stage="Ошибка распознавания речи",
-            error=str(exc),
+            error=explain_error(exc),
         )
 
 

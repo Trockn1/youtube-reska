@@ -188,6 +188,8 @@ class VideoMeta(BaseModel):
     captions_auto: bool = False  # YouTube auto-generated captions (no punctuation, lower accuracy)
     signals_used: list[str] = Field(default_factory=list)  # e.g. audio emotion, visual dynamics
     viewer_marks: list[ViewerMark] = Field(default_factory=list)  # timestamps from YouTube comments
+    tags: list[str] = Field(default_factory=list)  # author's YouTube tags + hashtags from the description
+    categories: list[str] = Field(default_factory=list)  # YouTube category, e.g. "Gaming", "Education"
 
 
 class AnalyzeResponse(BaseModel):
@@ -307,11 +309,12 @@ class RenderRequest(BaseModel):
     silence_threshold_db: float = Field(default=-32.0, ge=-50.0, le=-15.0)
     min_silence_sec: float = Field(default=0.55, ge=0.25, le=2.0)
     audio_crossfade: bool = True
-    loudnorm: bool = False
+    loudnorm: bool = True  # -14 LUFS: Shorts/Reels/TikTok level, no clipping
     music_file: Optional[str] = None
     music_volume_db: float = Field(default=-22.0, ge=-40.0, le=-6.0)
     music_ducking: bool = True
     watermark_file: Optional[str] = None
+    ad_file: Optional[str] = None  # advertiser's clip from data/assets/ads: inserted at the best moment
     watermark_position: WatermarkPosition = "top_right"
     watermark_opacity: float = Field(default=0.75, ge=0.15, le=1.0)
     watermark_scale: float = Field(default=0.15, ge=0.06, le=0.35)
@@ -361,11 +364,12 @@ class BatchRenderRequest(BaseModel):
     silence_threshold_db: float = Field(default=-32.0, ge=-50.0, le=-15.0)
     min_silence_sec: float = Field(default=0.55, ge=0.25, le=2.0)
     audio_crossfade: bool = True
-    loudnorm: bool = False
+    loudnorm: bool = True  # -14 LUFS: Shorts/Reels/TikTok level, no clipping
     music_file: Optional[str] = None
     music_volume_db: float = Field(default=-22.0, ge=-40.0, le=-6.0)
     music_ducking: bool = True
     watermark_file: Optional[str] = None
+    ad_file: Optional[str] = None  # advertiser's clip from data/assets/ads: inserted at the best moment
     watermark_position: WatermarkPosition = "top_right"
     watermark_opacity: float = Field(default=0.75, ge=0.15, le=1.0)
     watermark_scale: float = Field(default=0.15, ge=0.06, le=0.35)
@@ -397,6 +401,9 @@ class RenderJob(BaseModel):
     subtitle_style: str = "karaoke"
     uniqualized: bool = False
     satisfying_mode: Optional[str] = None
+    ad_at: Optional[float] = None  # second of the finished Short where the ad break starts
+    ad_duration: Optional[float] = None
+    ad_note: Optional[str] = None  # why this moment, or why the ad could not be inserted
     short_title: str = ""
     video_title: str = ""
     video_id: str = ""
@@ -505,11 +512,12 @@ class BatchQueueRequest(BaseModel):
     silence_threshold_db: float = Field(default=-32.0, ge=-50.0, le=-15.0)
     min_silence_sec: float = Field(default=0.55, ge=0.25, le=2.0)
     audio_crossfade: bool = True
-    loudnorm: bool = False
+    loudnorm: bool = True  # -14 LUFS: Shorts/Reels/TikTok level, no clipping
     music_file: Optional[str] = None
     music_volume_db: float = Field(default=-22.0, ge=-40.0, le=-6.0)
     music_ducking: bool = True
     watermark_file: Optional[str] = None
+    ad_file: Optional[str] = None  # advertiser's clip from data/assets/ads: inserted at the best moment
     watermark_position: WatermarkPosition = "top_right"
     watermark_opacity: float = Field(default=0.75, ge=0.15, le=1.0)
     watermark_scale: float = Field(default=0.15, ge=0.06, le=0.35)
@@ -575,6 +583,7 @@ class AutopilotRequest(BaseModel):
     proxy_url: Optional[str] = None
     music_file: Optional[str] = None
     watermark_file: Optional[str] = None
+    ad_file: Optional[str] = None  # advertiser's clip from data/assets/ads: inserted at the best moment
 
 
 class AutopilotItem(BaseModel):
@@ -593,6 +602,9 @@ class AutopilotItem(BaseModel):
     srt_url: Optional[str] = None
     download_filename: Optional[str] = None
     duration: Optional[float] = None
+    ad_at: Optional[float] = None  # second of the finished Short where the ad break starts
+    ad_duration: Optional[float] = None
+    ad_note: Optional[str] = None  # why this moment, or why the ad could not be inserted
     description: str = ""
     hashtags: list[str] = Field(default_factory=list)
     pinned_comment: str = ""

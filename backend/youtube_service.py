@@ -94,6 +94,34 @@ def get_ffmpeg_exe() -> str:
     return get_ffmpeg_info()[0]
 
 
+_AVUTIL_MAJOR: dict[str, int] = {}
+
+
+def _avutil_major(exe: str) -> int:
+    """libavutil major version of an FFmpeg build (59 = FFmpeg 7.0); 0 when unknown."""
+    if exe not in _AVUTIL_MAJOR:
+        try:
+            out = subprocess.run(
+                [exe, "-hide_banner", "-version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, encoding="utf-8", errors="replace", timeout=10,
+            ).stdout or ""
+            m = re.search(r"^libavutil\s+(\d+)\.", out, flags=re.M)
+            _AVUTIL_MAJOR[exe] = int(m.group(1)) if m else 0
+        except Exception:
+            _AVUTIL_MAJOR[exe] = 0
+    return _AVUTIL_MAJOR[exe]
+
+
+def filter_script_args(ffmpeg_exe: str, script_path: Path) -> list[str]:
+    """
+    Read a long filter_complex from a file. FFmpeg 7+ does this with `-/filter_complex <file>`;
+    `-filter_complex_script` is gone in FFmpeg 9 (the bundled imageio-ffmpeg build), so only very old builds get it.
+    """
+    if 0 < _avutil_major(ffmpeg_exe) < 59:
+        return ["-filter_complex_script", str(script_path)]
+    return ["-/filter_complex", str(script_path)]
+
+
 def get_cache_config() -> tuple[float, int]:
     try:
         max_gb = max(0.2, float(os.environ.get("CLIPPULSE_CACHE_MAX_GB", "2.0")))
@@ -502,8 +530,27 @@ def fetch_video_bundle(
         has_word_timings=any(bool(c.words) for c in transcript),
         has_heatmap=len(heatmap) > 0,
         captions_auto=bool(transcript) and bool((sub_fmt or {}).get("_auto")),
+        tags=_author_tags(info),
+        categories=[str(c) for c in (info.get("categories") or []) if c][:3],
     )
     return meta, transcript, heatmap, chapters
+
+
+DESC_HASHTAG_RX = re.compile(r"(?<![\w&])#([^\s#.,!?;:()\[\]«»\"'/]{2,40})")
+
+
+def _author_tags(info: dict) -> list[str]:
+    """The author's own tags plus the hashtags written in the description: they name the game / topic."""
+    raw = [str(t) for t in (info.get("tags") or []) if t]
+    raw += DESC_HASHTAG_RX.findall(str(info.get("description") or ""))
+    out: list[str] = []
+    seen: set[str] = set()
+    for t in raw:
+        t = re.sub(r"\s+", " ", t).strip()
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            out.append(t[:60])
+    return out[:40]
 
 
 # ===== Viewer timestamps from YouTube comments ("3:45 😂 он не ожидал") =====
